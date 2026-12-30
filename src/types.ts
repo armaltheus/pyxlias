@@ -1,0 +1,185 @@
+export interface KvNamespaceLike {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
+export interface Env {
+  SPOTIFY_CLIENT_ID?: string;
+  SPOTIFY_CLIENT_SECRET?: string;
+  SPOTIFY_REFRESH_TOKEN?: string;
+  MONOCHROME_SERVERS?: string;
+  MONOCHROME_SESSION?: string;
+  PROXY_SECRET?: string;
+  DEFAULT_MARKET?: string;
+  AUTH_KV?: KvNamespaceLike;
+}
+
+export type SpotifyAuthMode = "oauth" | "client_credentials" | "none";
+
+export interface SpotifyOAuthTokenRecord {
+  accessToken: string;
+  refreshToken: string;
+  expiresAtMs: number;
+  scope?: string;
+  displayName?: string;
+  market?: string;
+  updatedAtMs: number;
+}
+
+export interface SpotifyTokenStore {
+  load(): Promise<SpotifyOAuthTokenRecord | null>;
+  save(record: SpotifyOAuthTokenRecord): Promise<void>;
+  clear(): Promise<void>;
+}
+
+export interface SpotifyAuthStatus {
+  configured: boolean;
+  mode: SpotifyAuthMode;
+  oauthConnected: boolean;
+  oauthRestricted?: boolean;
+  oauthExpiresAt?: string;
+  oauthDisplayName?: string;
+  oauthMarket?: string;
+  storage: "kv" | "local" | "memory" | "env" | "none";
+}
+
+export interface ExecutionContextLike {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export type QualityTier = "LOSSLESS" | "HI_RES_LOSSLESS" | "HIGH" | "LOW";
+export type SourceMode = "auto" | "spotify" | "monochrome";
+export type StreamMode = "proxy" | "direct";
+export type LyricsSourceMode = "auto" | "lastwave" | "megalobiz" | "lyricsovh";
+export type MonochromeKind = "conductor" | "streamer" | "relay" | "hifi";
+
+export interface MonochromeServer {
+  url: string;
+  kind: MonochromeKind;
+  name: string;
+}
+
+export interface MochyTrack {
+  id: string;
+  title: string;
+  artist: string;
+  artistId?: string;
+  album?: string;
+  albumId?: string;
+  duration: number;
+  isrc?: string;
+  artworkURL?: string;
+  explicit?: boolean;
+  codec?: string;
+  quality?: string;
+  sampleRate?: number;
+  bitDepth?: number;
+}
+
+export interface MochyStreamResponse {
+  url: string;
+  format: string;
+  codec: string;
+  quality: string;
+  sampleRate?: number;
+  bitDepth?: number;
+}
+
+export interface MochyMetadataResponse {
+  album?: string;
+  releaseDate?: string;
+  genres?: string[];
+  label?: string;
+  about?: string;
+  coverUrl?: string;
+  isrc?: string;
+}
+
+export interface MochyLyricsResponse {
+  syncedLyrics?: string;
+  plainLyrics?: string;
+  source?: string;
+  syncType?: "word" | "line" | "plain";
+}
+
+export interface SpotifyTrackInfo {
+  id: string;
+  title: string;
+  artists: string[];
+  artistId?: string;
+  album?: string;
+  albumId?: string;
+  durationMs: number;
+  isrc?: string;
+  artworkUrl?: string;
+  explicit?: boolean;
+}
+
+export interface FlacInfo {
+  bitsPerSample: number;
+  sampleRate: number;
+  hiRes: boolean;
+}
+
+export interface StreamProbeResult {
+  ok: boolean;
+  status: number;
+  retryAfterS?: number;
+  flac?: FlacInfo | null;
+  codec?: string;
+  format?: string;
+  contentType?: string;
+}
+
+export type StreamOpenResult =
+  | {
+      status: "ok";
+      streamUrl: string;
+      upstreamHeaders?: Record<string, string>;
+      codec: string;
+      format: string;
+      quality: string;
+      sampleRate?: number;
+      bitDepth?: number;
+    }
+  | { status: "session_required"; server: string }
+  | { status: "rate_limited"; retryAfterS: number }
+  | { status: "not_found" }
+  | { status: "failed"; reason: string };
+
+export interface RequestConfig {
+  quality: QualityTier;
+  source: SourceMode;
+  market: string;
+  streamMode: StreamMode;
+  lyricsSource: LyricsSourceMode;
+  monochromeServer?: string;
+  monoSession?: string;
+}
+
+export interface TrackMatchQuery {
+  title: string;
+  artists: string[];
+  album?: string;
+  durationMs?: number;
+  isrc?: string;
+}
+
+export interface TrackMatchCandidate {
+  title: string;
+  artist: string;
+  album?: string;
+  durationMs?: number;
+  isrc?: string;
+}
+
+export interface TlsHealthInfo {
+  mode: "acme" | "manual" | "none";
+  domains?: string[];
+  expiresAt?: string;
+  daysRemaining?: number;
+  staging?: boolean;
+}

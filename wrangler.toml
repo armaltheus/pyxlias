@@ -1,0 +1,11 @@
+name = "pxylias"
+main = "src/worker.ts"
+compatibility_date = "2026-01-01"
+
+[[kv_namespaces]]
+binding = "AUTH_KV"
+id = "22ddf223e5384940afebee0843ab21c5"
+
+# Secrets & environment values are uploaded via `wrangler secret put` / `wrangler secret bulk`:
+#   SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, MONOCHROME_SERVERS,
+#   MONOCHROME_SESSION, PROXY_SECRET, DEFAULT_MARKET (optional SPOTIFY_REFRESH_TOKEN)
