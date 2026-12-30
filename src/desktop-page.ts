@@ -28,12 +28,15 @@ export function renderDesktopPageHtml(params: {
   version: string;
   authStatus: SpotifyAuthStatus;
   monochromeSessionConfigured: boolean;
+  jukeboxConfigured: boolean;
 }): string {
   const cleanOrigin = params.origin.replace(/\/+$/, "");
   const safeOrigin = escapeHtml(cleanOrigin);
   const safeVersion = escapeHtml(params.version);
   const spotifyLabel = escapeHtml(formatSpotifyMode(params.authStatus));
-  const monoLabel = params.monochromeSessionConfigured ? "Configured" : "Not set on server";
+  const jukeboxLabel = params.jukeboxConfigured ? "Jukebox (configured)" : "Jukebox (optional)";
+  const monoLabel = params.monochromeSessionConfigured ? "Monochrome (session set)" : "Monochrome (fallback)";
+  const backendsLabel = `Spectrima, ${jukeboxLabel}, ${monoLabel}`;
   const connectAction = params.authStatus.configured
     ? `<a class="btn-secondary" href="/auth/spotify">Connect Spotify account</a>`
     : `<p class="hint">Set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET on the server to enable Spotify login.</p>`;
@@ -368,8 +371,10 @@ export function renderDesktopPageHtml(params: {
           <dd>${safeVersion}</dd>
           <dt>Spotify auth</dt>
           <dd>${spotifyLabel}</dd>
-          <dt>Monochrome session</dt>
-          <dd>${monoLabel}</dd>
+          <dt>Audio backends</dt>
+          <dd>${escapeHtml(backendsLabel)}</dd>
+          <dt>Spatial audio</dt>
+          <dd>Dolby Atmos (E-AC-3 JOC) on supported Android devices</dd>
           <dt>Lyrics</dt>
           <dd>Lastwave, Megalobiz, Lyrics.ovh</dd>
         </dl>
@@ -385,6 +390,7 @@ export function renderDesktopPageHtml(params: {
     <footer>
       <span>By krokei (arma), Antigravity</span>
       <div class="footer-links">
+        <a class="inline-link" href="https://jukebox.work">Powered by Jukebox</a>
         <a class="inline-link" href="https://monochrome.st">Monochrome</a>
         <a class="inline-link" href="/manifest.json">manifest.json</a>
         <a class="inline-link" href="/pxylias.zip" download="pxylias.zip">pxylias.zip</a>

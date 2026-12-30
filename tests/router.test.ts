@@ -23,12 +23,15 @@ describe("router end-to-end", () => {
     expect(manifest.name).toBe("Pxylias");
     expect(manifest.description).toBe("Pretty sure all is from Monochrome and Spotify.");
     expect(manifest.author).toBe("krokei (arma), Antigravity");
-    expect(manifest.version).toBe("1.3.0");
+    expect(manifest.version).toBe("1.4.0");
     expect(manifest.url).toBe("https://mod.example");
     expect(manifest.banner).toBe("banner.jpg");
-    expect(manifest.flairs).toEqual(["lossless", "hi-res", "lyrics"]);
+    expect(manifest.flairs).toEqual(["lossless", "hi-res", "dolby-atmos", "lyrics"]);
     const settings = manifest.settings as Array<{ key: string; default?: string }>;
     expect(settings.find((s) => s.key === "quality")?.default).toBe("HI_RES_LOSSLESS");
+    expect(settings.find((s) => s.key === "atmos")?.default).toBe("off");
+    expect(settings.find((s) => s.key === "streamProvider")?.default).toBe("auto");
+    expect(settings.find((s) => s.key === "jukeboxSession")).toBeDefined();
     expect(settings.find((s) => s.key === "market")?.default).toBe("AUTO");
     expect(settings.find((s) => s.key === "lyricsSource")?.default).toBe("auto");
     const pages = manifest.pages as Array<{ id: string; title: string; blocks: Array<Record<string, unknown>> }>;
@@ -51,6 +54,8 @@ describe("router end-to-end", () => {
     expect(manifest.resources).toEqual(["search", "stream", "album", "artist", "lyrics", "metadata"]);
     expect(manifest.domains).toContain("i.scdn.co");
     expect(manifest.domains).toContain("image-cdn-ak.spotifycdn.com");
+    expect(manifest.domains).toContain("api.spectrima.org");
+    expect(manifest.domains).toContain("api.jukebox.work");
     expect(manifest.domains).toContain("custom.mono.example");
     // Ensure no PWA keys exist so Mochy never rejects it as a website manifest.
     for (const pwaKey of ["start_url", "display", "short_name", "icons"]) {
@@ -80,17 +85,24 @@ describe("router end-to-end", () => {
     const healthRes = await router.handle(new Request("https://mod.example/health"), {
       ...BASE_ENV,
       MONOCHROME_SESSION: "super-secret-value",
+      JUKEBOX_API_KEY: "mk.1800000000.test.supersecretkey",
     });
     const healthText = await healthRes.text();
     expect(healthText).not.toContain("super-secret-value");
+    expect(healthText).not.toContain("supersecretkey");
     expect(healthText).not.toContain("csecret");
     const healthJson = JSON.parse(healthText) as Record<string, unknown>;
     expect(healthJson.ok).toBe(true);
     expect(healthJson.id).toBe("pxylias");
+    expect(healthJson.version).toBe("1.4.0");
     expect(healthJson.spotifyAuthMode).toBe("client_credentials");
     expect(healthJson.spotifyOAuthConnected).toBe(false);
     expect(healthJson.spotifyAuthUrl).toBe("https://mod.example/auth/spotify");
     expect(healthJson.monochromeSessionConfigured).toBe(true);
+    expect(healthJson.spectrimaEnabled).toBe(true);
+    expect(healthJson.dolbyAtmosSupported).toBe(true);
+    expect(healthJson.jukeboxKeyConfigured).toBe(true);
+    expect(healthJson.jukeboxSessionConfigured).toBe(false);
   });
 
   test("handles search, cross-source sp: -> monochrome stream + Range proxy, direct mode, album, artist, and metadata merge", async () => {
@@ -291,7 +303,7 @@ describe("router end-to-end", () => {
       fetchFn: async () => Response.json({ error: "SESSION_REQUIRED" }, { status: 401 }),
     });
     const res401 = await router401.handle(
-      new Request("https://mod.example/stream/mc%3Aconductor%3Ax%3Aabc"),
+      new Request("https://mod.example/stream/mc%3Aconductor%3Ax%3Aabc?streamProvider=monochrome"),
       {},
     );
     expect(res401.status).toBe(401);
@@ -301,11 +313,75 @@ describe("router end-to-end", () => {
       fetchFn: async () => new Response("", { status: 429, headers: { "Retry-After": "11" } }),
     });
     const res429 = await router429.handle(
-      new Request("https://mod.example/stream/mc%3Aconductor%3Ax%3Aabc"),
+      new Request("https://mod.example/stream/mc%3Aconductor%3Ax%3Aabc?streamProvider=monochrome"),
       {},
     );
     expect(res429.status).toBe(429);
     expect(res429.headers.get("retry-after")).toBe("11");
+  });
+
+  test("serves Dolby Atmos stream from /stream/sp:...?atmos=auto&streamProvider=spectrima", async () => {
+    const mp4Head = new Uint8Array([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x31]);
+    const router = createRouter({
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === "https://accounts.spotify.com/api/token") {
+          return Response.json({ access_token: "sp-tok", expires_in: 3600 });
+        }
+        if (url.includes("api.spotify.com/v1/tracks/spAtmos1")) {
+          return Response.json({
+            id: "spAtmos1",
+            name: "Blinding Lights",
+            duration_ms: 201_570,
+            artists: [{ name: "The Weeknd" }],
+            external_ids: { isrc: "USUG11904206" },
+          });
+        }
+        if (url.includes("api.spectrima.org/api/catalog/search/tracks")) {
+          return Response.json({
+            tracks: [
+              {
+                trackId: "x:bl1",
+                title: "Blinding Lights",
+                artistNames: ["The Weeknd"],
+                duration: 201_570,
+                isrc: "USUG11904206",
+              },
+            ],
+          });
+        }
+        if (url.includes("api.spectrima.org/api/v2/play/x%3Abl1") && url.includes("atmos=true")) {
+          return Response.json({
+            url: "/api/media/audio/atmos-tok",
+            rid: "rid-atmos",
+            quality: "lossless",
+            lossless: false,
+            format: "m4a",
+            bitrate: 770,
+            atmos: true,
+            codec: "eac3-joc",
+          });
+        }
+        if (url.includes("/v2/report/")) return new Response("", { status: 204 });
+        if (url === "https://api.spectrima.org/api/media/audio/atmos-tok") {
+          return new Response(mp4Head as BodyInit, { status: 206, headers: { "Content-Type": "audio/mp4" } });
+        }
+        return new Response("", { status: 404 });
+      },
+    });
+
+    const res = await router.handle(
+      new Request("https://mod.example/stream/sp%3AspAtmos1?quality=HI_RES_LOSSLESS&atmos=auto&streamProvider=spectrima"),
+      BASE_ENV,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.codec).toBe("DOLBY ATMOS");
+    expect(body.quality).toBe("DOLBY_ATMOS");
+    expect(body.format).toBe("m4a");
+    expect(body.atmos).toBe(true);
+    expect(body.bitrate).toBe(770);
+    expect(String(body.url)).toStartWith("https://mod.example/audio/");
   });
 
   test("serves /lyrics from Lastwave word-synced output and returns 404 when query missing", async () => {
@@ -400,6 +476,9 @@ describe("router end-to-end", () => {
     expect(html).toContain("Copy module link");
     expect(html).toContain("/pxylias.zip");
     expect(html).toContain("/auth/spotify");
+    expect(html).toContain("Powered by Jukebox");
+    expect(html).toContain("https://jukebox.work");
+    expect(html).toContain("Spectrima");
     expect(html).not.toContain("\u2014");
 
     const rootJsonRes = await router.handle(new Request("https://mod.example/"), BASE_ENV);

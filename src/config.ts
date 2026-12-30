@@ -7,12 +7,13 @@ import type {
   RequestConfig,
   SourceMode,
   StreamMode,
+  StreamProviderMode,
 } from "./types";
 
 export const MODULE_ID = "pxylias";
 export const MODULE_NAME = "Pxylias";
 export const MODULE_DESCRIPTION = "Pretty sure all is from Monochrome and Spotify.";
-export const MODULE_VERSION = "1.3.0";
+export const MODULE_VERSION = "1.4.0";
 
 export const DEFAULT_ALLOWED_DOMAINS = [
   "i.scdn.co",
@@ -20,8 +21,24 @@ export const DEFAULT_ALLOWED_DOMAINS = [
   "image-cdn-fa.spotifycdn.com",
   "conductor.monochrome.st",
   "apiv2.monochrome.st",
+  "api.spectrima.org",
+  "spectrima.org",
+  "api.jukebox.work",
+  "jukebox.work",
   "resources.tidal.com",
 ] as const;
+
+export const SPECTRIMA_SERVER: MonochromeServer = {
+  url: "https://api.spectrima.org/api",
+  kind: "conductor",
+  name: "api.spectrima.org",
+};
+
+export const JUKEBOX_SERVER: MonochromeServer = {
+  url: "https://api.jukebox.work",
+  kind: "conductor",
+  name: "api.jukebox.work",
+};
 
 export const DEFAULT_MONOCHROME_SERVER: MonochromeServer = {
   url: "https://conductor.monochrome.st",
@@ -32,8 +49,10 @@ export const DEFAULT_MONOCHROME_SERVER: MonochromeServer = {
 const VALID_KINDS = new Set<MonochromeKind>(["conductor", "streamer", "relay", "hifi"]);
 const VALID_QUALITIES = new Set<QualityTier>(["LOSSLESS", "HI_RES_LOSSLESS", "HIGH", "LOW"]);
 const VALID_SOURCES = new Set<SourceMode>(["auto", "spotify", "monochrome"]);
+const VALID_STREAM_PROVIDERS = new Set<StreamProviderMode>(["auto", "spectrima", "jukebox", "monochrome"]);
 const VALID_STREAM_MODES = new Set<StreamMode>(["proxy", "direct"]);
 const VALID_LYRICS_SOURCES = new Set<LyricsSourceMode>(["auto", "lastwave", "megalobiz", "lyricsovh"]);
+const ATMOS_ON_WORDS = /^(auto|on|1|true|yes|always)$/i;
 
 function inferMonochromeKind(hostname: string): MonochromeKind {
   const lower = hostname.toLowerCase();
@@ -70,12 +89,21 @@ function parseSingleServer(entry: string): MonochromeServer | null {
   if (parsed.username || parsed.password) return null;
 
   const lowerHost = parsed.hostname.toLowerCase();
-  if (
-    !kindOverride &&
-    (lowerHost === "monochrome.st" || lowerHost === "www.monochrome.st") &&
-    (parsed.pathname === "" || parsed.pathname === "/")
-  ) {
-    return DEFAULT_MONOCHROME_SERVER;
+  const isRootPath = parsed.pathname === "" || parsed.pathname === "/";
+  if (!kindOverride && isRootPath) {
+    if (lowerHost === "monochrome.st" || lowerHost === "www.monochrome.st") {
+      return DEFAULT_MONOCHROME_SERVER;
+    }
+    if (
+      lowerHost === "spectrima.org" ||
+      lowerHost === "www.spectrima.org" ||
+      lowerHost === "api.spectrima.org"
+    ) {
+      return SPECTRIMA_SERVER;
+    }
+    if (lowerHost === "jukebox.work" || lowerHost === "www.jukebox.work") {
+      return JUKEBOX_SERVER;
+    }
   }
 
   const cleanUrl = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
@@ -90,27 +118,56 @@ function parseSingleServer(entry: string): MonochromeServer | null {
 export function parseMonochromeServers(
   envServers?: string,
   requestOverride?: string,
+  opts?: {
+    streamProvider?: StreamProviderMode;
+    jukeboxConfigured?: boolean;
+    includeDefaultBackends?: boolean;
+  },
 ): MonochromeServer[] {
-  const rawList: string[] = [];
+  const overrideServers: MonochromeServer[] = [];
   if (requestOverride && requestOverride.trim()) {
-    rawList.push(...requestOverride.split(","));
+    for (const item of requestOverride.split(",")) {
+      const parsed = parseSingleServer(item);
+      if (parsed) overrideServers.push(parsed);
+    }
   }
+
+  const envParsedServers: MonochromeServer[] = [];
   if (envServers && envServers.trim()) {
-    rawList.push(...envServers.split(","));
+    for (const item of envServers.split(",")) {
+      const parsed = parseSingleServer(item);
+      if (parsed) envParsedServers.push(parsed);
+    }
+  }
+
+  const candidates: MonochromeServer[] = [];
+  if (opts?.includeDefaultBackends) {
+    const provider = opts.streamProvider ?? "auto";
+    if (provider === "spectrima") {
+      candidates.push(...overrideServers, SPECTRIMA_SERVER);
+    } else if (provider === "jukebox") {
+      candidates.push(...overrideServers, JUKEBOX_SERVER);
+    } else if (provider === "monochrome") {
+      candidates.push(...overrideServers, ...envParsedServers, DEFAULT_MONOCHROME_SERVER);
+    } else {
+      candidates.push(
+        ...overrideServers,
+        ...envParsedServers,
+        ...(opts.jukeboxConfigured ? [JUKEBOX_SERVER] : []),
+        SPECTRIMA_SERVER,
+        DEFAULT_MONOCHROME_SERVER,
+      );
+    }
+  } else {
+    candidates.push(...overrideServers, ...envParsedServers, DEFAULT_MONOCHROME_SERVER);
   }
 
   const result: MonochromeServer[] = [];
   const seen = new Set<string>();
-
-  for (const item of rawList) {
-    const parsed = parseSingleServer(item);
-    if (!parsed || seen.has(parsed.url)) continue;
+  for (const parsed of candidates) {
+    if (seen.has(parsed.url)) continue;
     seen.add(parsed.url);
     result.push(parsed);
-  }
-
-  if (!seen.has(DEFAULT_MONOCHROME_SERVER.url)) {
-    result.push(DEFAULT_MONOCHROME_SERVER);
   }
 
   return result;
@@ -218,10 +275,23 @@ export function parseRequestConfig(url: URL, env: Env): RequestConfig {
     ? (rawLyricsSource as LyricsSourceMode)
     : "auto";
 
+  const atmos = ATMOS_ON_WORDS.test((url.searchParams.get("atmos") || "").trim());
+
+  const rawStreamProvider = (url.searchParams.get("streamProvider") || "auto").trim().toLowerCase();
+  const streamProvider: StreamProviderMode = VALID_STREAM_PROVIDERS.has(
+    rawStreamProvider as StreamProviderMode,
+  )
+    ? (rawStreamProvider as StreamProviderMode)
+    : "auto";
+
   const monochromeServer = url.searchParams.get("monochromeServer")?.trim() || undefined;
   const querySession = url.searchParams.get("monoSession")?.trim();
   const envSession = env.MONOCHROME_SESSION?.trim();
   const monoSession = querySession || envSession || undefined;
+
+  const queryJukeboxSession = url.searchParams.get("jukeboxSession")?.trim();
+  const envJukeboxSession = env.JUKEBOX_SESSION?.trim();
+  const jukeboxSession = queryJukeboxSession || envJukeboxSession || undefined;
 
   return {
     quality,
@@ -229,8 +299,11 @@ export function parseRequestConfig(url: URL, env: Env): RequestConfig {
     market,
     streamMode,
     lyricsSource,
+    atmos,
+    streamProvider,
     monochromeServer,
     monoSession,
+    jukeboxSession,
   };
 }
 
@@ -286,13 +359,14 @@ export function buildManifest(env: Env, origin?: string): Record<string, unknown
   }
   spotifyAuthBlocks.push(
     { type: "divider" },
-    { type: "heading", text: "Monochrome Session", size: 18 },
+    { type: "heading", text: "Sessions", size: 18 },
     {
       type: "text",
-      text: "If lossless streaming asks for a session, open monochrome.st, play any track, and paste playback-session.session below.",
+      text: "Spectrima works without a session for Hi-Res FLAC and Dolby Atmos. Only paste a Monochrome or Jukebox session if you select those backends.",
     },
     { type: "button", text: "Open Monochrome", link: "https://monochrome.st" },
     { type: "setting", key: "monoSession" },
+    { type: "setting", key: "jukeboxSession" },
   );
 
   const manifest: Record<string, unknown> = {
@@ -303,7 +377,7 @@ export function buildManifest(env: Env, origin?: string): Record<string, unknown
     author: "krokei (arma), Antigravity",
     category: "sources",
     subcategory: "stream",
-    flairs: ["lossless", "hi-res", "lyrics"],
+    flairs: ["lossless", "hi-res", "dolby-atmos", "lyrics"],
     icon: "icon.png",
     banner: "banner.jpg",
     resources: ["search", "stream", "album", "artist", "lyrics", "metadata"],
@@ -314,7 +388,7 @@ export function buildManifest(env: Env, origin?: string): Record<string, unknown
       {
         id: "spotify-auth",
         title: "Spotify Auth & Session",
-        subtitle: "Connect Spotify or update Monochrome session",
+        subtitle: "Connect Spotify or update backend sessions",
         blocks: spotifyAuthBlocks,
       },
     ],
@@ -325,6 +399,52 @@ export function buildManifest(env: Env, origin?: string): Record<string, unknown
         type: "select",
         default: "HI_RES_LOSSLESS",
         options: ["HI_RES_LOSSLESS", "LOSSLESS", "HIGH", "LOW"],
+      },
+      {
+        key: "atmos",
+        label: "Spatial audio",
+        type: "select",
+        default: "off",
+        options: [
+          {
+            value: "off",
+            label: "Stereo (FLAC)",
+            description: "Standard lossless or Hi-Res FLAC stereo",
+          },
+          {
+            value: "auto",
+            label: "Dolby Atmos",
+            description: "Request Dolby Atmos (E-AC-3 JOC) when supported, fallback to FLAC",
+          },
+        ],
+      },
+      {
+        key: "streamProvider",
+        label: "Audio backend",
+        type: "select",
+        default: "auto",
+        options: [
+          {
+            value: "auto",
+            label: "Auto (Jukebox + Spectrima + Monochrome)",
+            description: "Use Jukebox when keyed, Spectrima for open Hi-Res and Atmos, fallback Monochrome",
+          },
+          {
+            value: "spectrima",
+            label: "Spectrima",
+            description: "Hi-Res FLAC and Dolby Atmos via api.spectrima.org",
+          },
+          {
+            value: "jukebox",
+            label: "Jukebox",
+            description: "Conductor API via api.jukebox.work (requires key or session)",
+          },
+          {
+            value: "monochrome",
+            label: "Monochrome",
+            description: "Stream via conductor.monochrome.st or custom servers",
+          },
+        ],
       },
       {
         key: "source",
@@ -421,6 +541,12 @@ export function buildManifest(env: Env, origin?: string): Record<string, unknown
         label: "Monochrome session (optional)",
         type: "text",
         hint: "Session value from monochrome.st (?s=...)",
+      },
+      {
+        key: "jukeboxSession",
+        label: "Jukebox session (optional)",
+        type: "text",
+        hint: "Temporary session token (?s=...) for api.jukebox.work",
       },
     ],
   };

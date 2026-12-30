@@ -10,6 +10,8 @@ export interface Env {
   SPOTIFY_REFRESH_TOKEN?: string;
   MONOCHROME_SERVERS?: string;
   MONOCHROME_SESSION?: string;
+  JUKEBOX_API_KEY?: string;
+  JUKEBOX_SESSION?: string;
   PROXY_SECRET?: string;
   DEFAULT_MARKET?: string;
   AUTH_KV?: KvNamespaceLike;
@@ -52,6 +54,7 @@ export type FetchLike = (input: string | URL | Request, init?: RequestInit) => P
 
 export type QualityTier = "LOSSLESS" | "HI_RES_LOSSLESS" | "HIGH" | "LOW";
 export type SourceMode = "auto" | "spotify" | "monochrome";
+export type StreamProviderMode = "auto" | "spectrima" | "jukebox" | "monochrome";
 export type StreamMode = "proxy" | "direct";
 export type LyricsSourceMode = "auto" | "lastwave" | "megalobiz" | "lyricsovh";
 export type MonochromeKind = "conductor" | "streamer" | "relay" | "hifi";
@@ -86,6 +89,8 @@ export interface MochyStreamResponse {
   quality: string;
   sampleRate?: number;
   bitDepth?: number;
+  atmos?: boolean;
+  bitrate?: number;
 }
 
 export interface MochyMetadataResponse {
@@ -144,6 +149,8 @@ export type StreamOpenResult =
       quality: string;
       sampleRate?: number;
       bitDepth?: number;
+      atmos?: boolean;
+      bitrate?: number;
     }
   | { status: "session_required"; server: string }
   | { status: "rate_limited"; retryAfterS: number }
@@ -156,8 +163,11 @@ export interface RequestConfig {
   market: string;
   streamMode: StreamMode;
   lyricsSource: LyricsSourceMode;
+  atmos: boolean;
+  streamProvider: StreamProviderMode;
   monochromeServer?: string;
   monoSession?: string;
+  jukeboxSession?: string;
 }
 
 export interface TrackMatchQuery {

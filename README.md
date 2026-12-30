@@ -2,7 +2,7 @@
 
 > *Pretty sure all is from Monochrome and Spotify.*
 
-Mochy Web Module (`v1.3.0`) for Mochy Music (Android) and Mochy Desktop (`ryukeicii/Mochy-Desktop`). Combines Spotify catalog metadata, Monochrome lossless and Hi-Res FLAC playback, and multi-source synced lyrics on standard Web APIs (Bun or Cloudflare Workers, zero runtime dependencies).
+Mochy Web Module (`v1.4.0`) for Mochy Music (Android) and Mochy Desktop (`ryukeicii/Mochy-Desktop`). Combines Spotify catalog metadata, Hi-Res FLAC and Dolby Atmos (`eac3-joc`) playback via Spectrima, Jukebox, and Monochrome, and multi-source synced lyrics on standard Web APIs (Bun or Cloudflare Workers, zero runtime dependencies).
 
 - Live Worker: `https://pxylias.anntuongg.workers.dev`
 - Desktop setup: `https://pxylias.anntuongg.workers.dev/desktop`
@@ -10,9 +10,10 @@ Mochy Web Module (`v1.3.0`) for Mochy Music (Android) and Mochy Desktop (`ryukei
 
 ## Features
 
-- Searches Spotify Web API (with Embed fallback for public links) and Monochrome, supporting `sp:<id>` and `mc:<kind>:<id>` tracks, albums, and artists.
-- Matches Spotify tracks to Monochrome by ISRC, title/artist similarity, and duration, probes FLAC `STREAMINFO`, and streams through an HMAC-SHA256 signed Range proxy (6-hour TTL, SSRF-filtered) or direct mode.
-- Fetches lyrics from three public providers not bundled in Mochy: Lastwave (`clashgram.org`, word-synced), Megalobiz (line-synced LRC), and Lyrics.ovh (plain text), with YouTube title cleanup for Mochy Desktop.
+- Searches Spotify Web API (with Embed fallback for public links) plus Conductor v2 backends (`api.spectrima.org`, `api.jukebox.work`, `conductor.monochrome.st`), supporting `sp:<id>` and `mc:<kind>:<id>`.
+- Streams lossless and 24-bit Hi-Res FLAC (probed via `STREAMINFO`) through an HMAC-SHA256 signed Range proxy (6-hour TTL, SSRF-filtered) or direct mode.
+- Requests Dolby Atmos (`eac3-joc`) when `atmos=auto` is enabled in Mochy; skips unsupported MPEG-H 3D / AC-4 mixes and falls back to stereo FLAC.
+- Fetches lyrics from Lastwave (`clashgram.org`, word-synced), Megalobiz (line-synced LRC), and Lyrics.ovh (plain text), with YouTube title cleanup for Mochy Desktop.
 - Ships a Desktop ZIP without Android `pages` so Mochy Desktop lists Pxylias under Sources instead of Looks.
 
 ## Install
@@ -21,7 +22,7 @@ Mochy Web Module (`v1.3.0`) for Mochy Music (Android) and Mochy Desktop (`ryukei
 
 1. Open **Settings > Module Manager > Add > Web link**.
 2. Paste `https://pxylias.anntuongg.workers.dev` (or your self-hosted URL).
-3. Enable Pxylias, configure settings if needed, and run **Test the module**.
+3. Enable Pxylias, choose **Audio backend** (`auto`, `spectrima`, `jukebox`, `monochrome`) or **Spatial audio** (`off` / `auto`), and run **Test the module**.
 4. For plain HTTP on LAN, localhost, Termux, or Tailscale, enable **Settings > Security & privacy > Allow HTTP**.
 
 ### Mochy Desktop
@@ -32,21 +33,23 @@ Mochy Web Module (`v1.3.0`) for Mochy Music (Android) and Mochy Desktop (`ryukei
 
 ## Auth & Sources
 
-- **Spotify**: Runs automatically via Client Credentials when `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set (auto-cached, re-authenticated on `401`). For optional personal OAuth2 linking with auto-refresh (`AUTH_KV` or `.spotify-auth.json`), register `https://<your-host>/auth/spotify/callback` and open `/auth/spotify`.
-- **Monochrome**: Catalog endpoints on `conductor.monochrome.st` are public. Official playback routes require a `?s=...` session gated by Cloudflare Turnstile; Pxylias does not bypass Turnstile or DRM. Paste a manual session from `https://monochrome.st` into `MONOCHROME_SESSION` / module settings, or set `MONOCHROME_SERVERS` to a self-hosted server (`MONOCHROME_SESSION` is only sent to `*.monochrome.st`).
+- **Spectrima**: Default open Conductor backend (`https://api.spectrima.org/api`) serving Hi-Res FLAC and Dolby Atmos without a session token.
+- **Jukebox**: Powered by [Jukebox](https://jukebox.work). Set server-side `JUKEBOX_API_KEY` (never exposed to clients) so Pxylias exchanges and caches sessions via `POST /session` (renews 30 minutes before expiry and retries once on `401`), or paste a temporary `jukeboxSession`.
+- **Spotify**: Runs automatically via Client Credentials when `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set. For optional personal OAuth2 linking (`AUTH_KV` or `.spotify-auth.json`), register `https://<your-host>/auth/spotify/callback` and open `/auth/spotify`.
+- **Monochrome**: Catalog endpoints on `conductor.monochrome.st` are public. Official playback routes require a `?s=...` session gated by Cloudflare Turnstile; Pxylias does not bypass Turnstile or DRM. Paste a manual session into `MONOCHROME_SESSION` (`*.monochrome.st` only) or configure `MONOCHROME_SERVERS`.
 
 ## Endpoints
 
 | Route | Purpose |
 | --- | --- |
-| `GET /manifest.json` | Mochy module manifest (includes Android `pages` and settings) |
+| `GET /manifest.json` | Mochy module manifest (Android `pages`, `atmos`, `streamProvider`, settings) |
 | `GET /pxylias.zip` | Mochy Desktop ZIP (`manifest.json` without `pages`, `icon.png`, `banner.jpg`) |
 | `GET /desktop` | Setup page (also returned on `GET /` when `Accept: text/html`) |
-| `GET /search`, `/album`, `/artist` | Spotify and Monochrome catalog lookup |
-| `GET /stream/:id`, `/audio/:token` | Track matching, FLAC probe, and signed HTTP `Range` proxy |
-| `GET /lyrics`, `/metadata` | Multi-source lyrics (`lastwave`, `megalobiz`, `lyricsovh`) and merged metadata |
+| `GET /search`, `/album`, `/artist` | Spotify and Conductor catalog lookup |
+| `GET /stream/:id`, `/audio/:token` | Match, FLAC/Atmos probe, and signed HTTP `Range` proxy |
+| `GET /lyrics`, `/metadata` | Multi-source lyrics and merged metadata |
 | `GET /auth/spotify*` | OAuth2 login, callback, status, and `POST /auth/spotify/logout` |
-| `GET /icon.png`, `/banner.jpg`, `/health` | Generated PNG icon, 2:1 banner ([DESIGN.md](DESIGN.md)), and secret-free health booleans |
+| `GET /icon.png`, `/banner.jpg`, `/health` | PNG icon, 2:1 banner ([DESIGN.md](DESIGN.md)), and secret-free health booleans |
 
 ## Self-Host & Deploy
 
@@ -58,15 +61,7 @@ bun install
 bun run start
 ```
 
-Listens on `http://127.0.0.1:8787` by default (`/manifest.json`, `/desktop`, `/health`).
-
-### HTTPS with Let's Encrypt
-
-Configure one of the three modes documented in [.env.example](.env.example):
-
-1. **Built-in ACME v2**: Set `ACME_DOMAINS` and `ACME_EMAIL` (ports `80`/`443` open). Auto-issues, renews (`<= 30` days), and hot-reloads TLS without restarting.
-2. **Certbot / manual certs**: Set `TLS_CERT_PATH` and `TLS_KEY_PATH` (optional `ACME_WEBROOT`). Hot-reloads on mtime change or `SIGHUP`.
-3. **Docker Compose + Caddy**: Set `DOMAIN=music.example.com` and run `docker compose up -d --build`.
+Listens on `http://127.0.0.1:8787`. Let's Encrypt HTTPS modes (ACME v2, Certbot hot-reload, Docker + Caddy) are documented in [.env.example](.env.example).
 
 ### Cloudflare Workers
 
@@ -74,12 +69,12 @@ Configure one of the three modes documented in [.env.example](.env.example):
 bunx wrangler login
 bunx wrangler secret put SPOTIFY_CLIENT_ID
 bunx wrangler secret put SPOTIFY_CLIENT_SECRET
-bunx wrangler secret put MONOCHROME_SESSION
+bunx wrangler secret put JUKEBOX_API_KEY
 bunx wrangler secret put PROXY_SECRET
 bun run deploy
 ```
 
-Add custom Monochrome servers in `wrangler.toml` under `[vars]` (`MONOCHROME_SERVERS`).
+`MONOCHROME_SESSION`, `JUKEBOX_SESSION`, and custom `MONOCHROME_SERVERS` are optional.
 
 ## Development
 

@@ -16,6 +16,7 @@ import { getBannerJpeg } from "./banner";
 import { renderDesktopPageHtml } from "./desktop-page";
 import { getIconPng } from "./icon";
 import { createProxyToken, handleAudioProxy, resolveProxySecret } from "./proxy";
+import { JukeboxSessionManager, isJukeboxHost } from "./sources/jukebox-auth";
 import { LyricsClient } from "./sources/lyrics";
 import { MonochromeClient, parseMonochromeTrackId } from "./sources/monochrome";
 import { SpotifyClient } from "./sources/spotify";
@@ -193,6 +194,7 @@ export function createRouter(
     deps.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
   const getTlsStatus = deps.getTlsStatus;
   const spotify = new SpotifyClient(fetchFn, deps.spotifyTokenStore);
+  const jukeboxAuth = new JukeboxSessionManager(fetchFn);
   const lyrics = new LyricsClient(fetchFn);
 
   return {
@@ -234,10 +236,17 @@ export function createRouter(
       const origin = resolveOrigin(req);
       const allowedDomains = new Set(extractAllowedDomains(env));
       const reqConfig = parseRequestConfig(url, env);
-      const servers = parseMonochromeServers(env.MONOCHROME_SERVERS, reqConfig.monochromeServer);
+      const jukeboxConfigured = Boolean(env.JUKEBOX_API_KEY?.trim() || reqConfig.jukeboxSession);
+      const servers = parseMonochromeServers(env.MONOCHROME_SERVERS, reqConfig.monochromeServer, {
+        streamProvider: reqConfig.streamProvider,
+        jukeboxConfigured,
+        includeDefaultBackends: true,
+      });
       const monochrome = new MonochromeClient({
         fetchFn,
         waitUntil: ctx ? (p) => ctx.waitUntil(p) : undefined,
+        sessionResolver: (server, opts) =>
+          jukeboxAuth.getSession(env, server.url, reqConfig.jukeboxSession, opts),
       });
 
       const serveDesktopPage = async (): Promise<Response> => {
@@ -247,6 +256,7 @@ export function createRouter(
           version: MODULE_VERSION,
           authStatus,
           monochromeSessionConfigured: Boolean(env.MONOCHROME_SESSION?.trim()),
+          jukeboxConfigured: Boolean(env.JUKEBOX_API_KEY?.trim() || env.JUKEBOX_SESSION?.trim()),
         });
         return new Response(isHead ? null : html, {
           status: 200,
@@ -456,6 +466,10 @@ export function createRouter(
           spotifyAuthUrl: `${origin}/auth/spotify`,
           monochromeServers: servers.map((s) => ({ name: s.name, kind: s.kind })),
           monochromeSessionConfigured: Boolean(env.MONOCHROME_SESSION?.trim()),
+          spectrimaEnabled: true,
+          dolbyAtmosSupported: true,
+          jukeboxKeyConfigured: Boolean(env.JUKEBOX_API_KEY?.trim()),
+          jukeboxSessionConfigured: Boolean(env.JUKEBOX_SESSION?.trim()),
         };
         const tls = getTlsStatus?.();
         if (tls) body.tls = tls;
@@ -557,27 +571,30 @@ export function createRouter(
             reqConfig.quality,
             servers,
             reqConfig.monoSession,
+            reqConfig.atmos,
           );
         } else {
           const { kind, rawId } = parseMonochromeTrackId(trackId);
-          outcome = await monochrome.openStream(rawId, kind, reqConfig.quality, servers, reqConfig.monoSession);
+          outcome = await monochrome.openStream(
+            rawId,
+            kind,
+            reqConfig.quality,
+            servers,
+            reqConfig.monoSession,
+            reqConfig.atmos,
+          );
         }
 
         if (outcome.status === "session_required") {
-          return jsonResponse(
-            {
-              error:
-                "Monochrome requires a session token (?s=...) from monochrome.st, or configure a custom Monochrome server",
-            },
-            401,
-            {},
-            isHead,
-          );
+          const error = isJukeboxHost(`https://${outcome.server}`)
+            ? "Jukebox requires JUKEBOX_API_KEY on the server or a Jukebox session (?s=...)"
+            : "Monochrome requires a session token (?s=...) from monochrome.st, or switch Audio backend to Spectrima";
+          return jsonResponse({ error }, 401, {}, isHead);
         }
 
         if (outcome.status === "rate_limited") {
           return jsonResponse(
-            { error: "Monochrome rate limited, retry shortly" },
+            { error: "Audio backend rate limited, retry shortly" },
             429,
             { "Retry-After": String(outcome.retryAfterS) },
             isHead,
@@ -585,7 +602,7 @@ export function createRouter(
         }
 
         if (outcome.status === "not_found") {
-          return jsonResponse({ error: "Track not available on Monochrome" }, 404, {}, isHead);
+          return jsonResponse({ error: "Track not available on configured audio backends" }, 404, {}, isHead);
         }
 
         if (outcome.status === "failed") {
@@ -619,6 +636,8 @@ export function createRouter(
         };
         if (outcome.sampleRate) payload.sampleRate = outcome.sampleRate;
         if (outcome.bitDepth) payload.bitDepth = outcome.bitDepth;
+        if (outcome.atmos) payload.atmos = true;
+        if (outcome.bitrate) payload.bitrate = outcome.bitrate;
 
         return jsonResponse(payload, 200, {}, isHead);
       }
