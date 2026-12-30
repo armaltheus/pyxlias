@@ -1,62 +1,89 @@
-# Pxylias — Mochy Music Web Module
+# Pxylias: Mochy Music & Mochy Desktop Web Module
 
 > *Pretty sure all is from Monochrome and Spotify.*
 
-Web Module (`#modules-web`) dành cho **Mochy Music**, kết hợp catalog/metadata từ **Spotify** và stream lossless FLAC từ **Monochrome**. Chạy được cả local bằng **Bun** (PC / VPS / Termux) lẫn deploy miễn phí lên **Cloudflare Workers**.
+Pxylias is a Web Module (`#modules-web`) for Mochy Music (Android) and Mochy Desktop (`ryukeicii/Mochy-Desktop`). It pairs Spotify catalog metadata with lossless and Hi-Res FLAC streaming from Monochrome, plus synced lyrics from three public providers. The same codebase runs locally on Bun (PC, VPS, or Termux) and deploys to Cloudflare Workers.
 
-## Kiến trúc
+- Live instance: `https://pxylias.anntuongg.workers.dev`
+- Desktop setup page: `https://pxylias.anntuongg.workers.dev/desktop`
+- Desktop archive: `https://pxylias.anntuongg.workers.dev/pxylias.zip`
+- Source repository: `https://github.com/armaltheus/pyxlias`
 
-- Core chuẩn Web Standards (`Request` / `Response` / `fetch` / `crypto.subtle`), không phụ thuộc thư viện runtime bên ngoài.
-- `GET /manifest.json` — manifest chuẩn Mochy (không chứa key PWA).
-- `GET /icon.png` — icon PNG 128×128 tự sinh bằng TypeScript thuần.
-- `GET /banner.jpg`: ảnh bìa 1600×800 (2:1) cho trang module và Module Store, hướng thiết kế ghi trong `DESIGN.md`.
-- `GET /lyrics`: tổng hợp lời bài hát từ 3 nguồn công khai mà Mochy chưa tích hợp sẵn: Lastwave Lyrics (`clashgram.org`, word-synced theo ISRC/title/artist), Megalobiz Public API (synced LRC dự phòng), và Lyrics.ovh (plain text dự phòng). Hỗ trợ tuỳ chọn `lyricsSource` (`auto`, `lastwave`, `megalobiz`, `lyricsovh`).
-- `GET /search` — tìm qua Spotify Web API (khi có credentials), URL Spotify công khai qua Embed (không cần credentials), hoặc fallback/trực tiếp từ Monochrome.
-- `GET /album?id=...` & `GET /artist?id=...` — hỗ trợ cả `sp:<id>` và `mc:<kind>:<id>`.
-- `GET /stream/:id` — tự động match bài hát Spotify sang Monochrome (ưu tiên ISRC, độ tương đồng tiêu đề/nghệ sĩ và chênh lệch thời lượng <= 5s), probe FLAC STREAMINFO và trả URL proxy đã ký HMAC-SHA256 (hoặc direct nếu bật `streamMode=direct` và host nằm trong `domains`).
-- `GET /metadata` — gộp thông tin album, ngày phát hành, thể loại, hãng đĩa, mô tả và ảnh bìa từ Spotify + Monochrome.
-- `GET/HEAD /audio/:token` — streaming proxy hỗ trợ `Range` (`200`/`206`, `Accept-Ranges: bytes`) và chặn SSRF/redirect nội bộ.
-- `GET /health` — trạng thái cấu hình (chỉ trả boolean, không lộ secret).
+## Architecture & Endpoints
 
-## Lưu ý về Spotify & Monochrome
+The core uses standard Web APIs (`Request`, `Response`, `fetch`, `crypto.subtle`) with zero external runtime dependencies.
 
-1. **Spotify auto-auth (2 chế độ)**:
-   - **Mặc định (Client Credentials tự động)**: điền `SPOTIFY_CLIENT_ID` và `SPOTIFY_CLIENT_SECRET` (tạo tại [Spotify Developer Dashboard](https://developer.spotify.com/dashboard)). Pxylias tự xin token, cache và tự re-auth khi gặp `401`. Không có credentials thì vẫn resolve link `open.spotify.com/...` qua Embed công khai và fallback search sang Monochrome.
-   - **Tuỳ chọn gắn tài khoản Spotify (OAuth2 + tự refresh)**: thêm Redirect URI `https://<host-của-bạn>/auth/spotify/callback` trong Spotify Developer Dashboard, rồi mở `https://<host-của-bạn>/auth/spotify`. Token được lưu trong **Cloudflare KV** (`AUTH_KV`) hoặc file local `.spotify-auth.json` và tự refresh khi sắp hết hạn (nếu refresh lỗi sẽ tự fallback về Client Credentials). Kiểm tra tại `/auth/spotify/status`, huỷ liên kết bằng `POST /auth/spotify/logout`.
-2. **Monochrome stream session**:
-   - Catalog của `https://conductor.monochrome.st` (`/catalog/search/tracks`, `/catalog/releases/{id}`, `/catalog/artists/{id}`) hoạt động công khai.
-   - Endpoint phát nhạc chính thức (`/v2/play/{id}`, `/listen/{id}`) yêu cầu session `?s=...` (do Cloudflare Turnstile của Monochrome bảo vệ). Plugin **không** tự giải hoặc vượt Turnstile.
-   - Bạn có 2 cách phát nhạc:
-     - Dán session `?s=...` lấy thủ công từ trình duyệt tại `https://monochrome.st` vào biến `MONOCHROME_SESSION` hoặc ô **Monochrome session (optional)** trong Mochy.
-     - Hoặc trỏ `MONOCHROME_SERVERS` / **Custom Monochrome server** sang server Monochrome/Streamer/Relay/HiFi tự host hoặc không yêu cầu session. Token `MONOCHROME_SESSION` chỉ được gửi tới `*.monochrome.st`, không gửi sang server bên thứ ba.
+- `GET /manifest.json`: Mochy module manifest without PWA keys, including module settings and Android `pages`.
+- `GET /pxylias.zip`: Stored ZIP package for Mochy Desktop (`manifest.json`, `icon.png`, `banner.jpg`). The packaged manifest omits `pages` so Mochy Desktop places Pxylias on the Sources shelf instead of treating it as a Look theme.
+- `GET /desktop` (or `GET /` with `Accept: text/html`): Setup page showing live Spotify and Monochrome status, a copyable module URL, the `pxylias.zip` download, and a link to connect Spotify. Non-HTML clients calling `GET /` still receive JSON.
+- `GET /icon.png`: 128x128 PNG icon generated directly in TypeScript.
+- `GET /banner.jpg`: 1600x800 (2:1) banner for the module header and Module Store, documented in [DESIGN.md](DESIGN.md).
+- `GET /search`: Searches Spotify Web API when credentials are present, resolves public `open.spotify.com` links via Embed without credentials, or searches Monochrome directly as fallback.
+- `GET /album?id=...` and `GET /artist?id=...`: Accepts both `sp:<id>` and `mc:<kind>:<id>` identifiers.
+- `GET /stream/:id`: Matches a Spotify track to Monochrome (prioritizing ISRC, title/artist similarity, and duration difference within 5 seconds), probes FLAC `STREAMINFO`, and returns an HMAC-SHA256 signed proxy URL (or a direct upstream URL when `streamMode=direct` and the host is listed in `domains`).
+- `GET /lyrics`: Queries three public lyrics sources that Mochy does not bundle: Lastwave Lyrics (`clashgram.org`, word-synced via ISRC, title, and artist), Megalobiz Public API (line-synced LRC fallback), and Lyrics.ovh (plain-text fallback). Selectable via the `lyricsSource` setting (`auto`, `lastwave`, `megalobiz`, `lyricsovh`).
+- `GET /metadata`: Merges album details, release date, genres, label, description, and artwork from Spotify and Monochrome.
+- `GET/HEAD /audio/:token`: Streaming proxy with HTTP `Range` support (`200`/`206`, `Accept-Ranges: bytes`, 6-hour token TTL) and SSRF/internal-redirect filtering.
+- `GET /health`: Reports configuration booleans without exposing secret values.
 
-## Chạy local bằng Bun
+## Notes on Spotify & Monochrome
+
+1. **Spotify auto-auth (two modes)**
+   - **Default (automatic Client Credentials)**: Set `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` from the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard). Pxylias fetches and caches app tokens automatically and re-authenticates on `401`. Without credentials, public `open.spotify.com/...` URLs still resolve through Spotify Embed and text searches fall back to Monochrome.
+   - **Optional personal account linking (OAuth2 with refresh)**: Add `https://<your-host>/auth/spotify/callback` as a Redirect URI in the Spotify Developer Dashboard, then open `https://<your-host>/auth/spotify`. Tokens persist in Cloudflare KV (`AUTH_KV`) or local `.spotify-auth.json` and refresh before expiry, falling back to Client Credentials if refresh fails. Check status at `/auth/spotify/status` or unlink with `POST /auth/spotify/logout`.
+
+2. **Monochrome playback sessions**
+   - Catalog routes on `https://conductor.monochrome.st` (`/catalog/search/tracks`, `/catalog/releases/{id}`, `/catalog/artists/{id}`) work publicly.
+   - Official playback routes (`/v2/play/{id}`, `/listen/{id}`) require a `?s=...` session gated by Monochrome's Cloudflare Turnstile check. Pxylias does not solve or bypass Turnstile or DRM.
+   - You can supply playback access in two ways:
+     - Paste a `?s=...` session copied manually from your browser at `https://monochrome.st` into `MONOCHROME_SESSION` or the **Monochrome session (optional)** module setting in Mochy.
+     - Point `MONOCHROME_SERVERS` or **Custom Monochrome server** to a self-hosted or open Monochrome, Streamer, Relay, or HiFi server. Pxylias sends `MONOCHROME_SESSION` only to `*.monochrome.st` and never forwards it to third-party hosts.
+
+## Install in Mochy Music (Android)
+
+1. Open Mochy Music and go to **Settings > Module Manager > Add > Web link**.
+2. Paste the server URL, for example `https://pxylias.anntuongg.workers.dev` or `http://<lan-ip>:8787`.
+3. Enable Pxylias and adjust settings as needed: **Audio quality**, **Catalog source**, **Spotify market**, **Stream delivery**, **Lyrics source**, **Custom Monochrome server**, and **Monochrome session (optional)**.
+4. Tap **Test the module** to run the Search, Stream, and Decode checks.
+
+If you host over plain HTTP on localhost, LAN, Termux, or Tailscale, enable **Settings > Security & privacy > Allow HTTP** in Mochy Music.
+
+## Install in Mochy Desktop
+
+Mochy Desktop (`ryukeicii/Mochy-Desktop`, native Rust app for Windows, macOS, and Linux) supports Pxylias in two ways:
+
+1. **Web URL**: Open **Settings > Modules > Add modules**, paste `https://pxylias.anntuongg.workers.dev`, and select **Add**.
+2. **ZIP package**: Download `https://pxylias.anntuongg.workers.dev/pxylias.zip` and pick it with **Choose a file**. Because the ZIP manifest omits `pages`, Mochy Desktop registers Pxylias under **Sources** rather than **Looks**.
+3. **Browser setup & Spotify linking**: Open `/desktop` (or open the server URL directly in a browser) to check live status, copy the module URL, download `pxylias.zip`, or open `/auth/spotify`.
+
+Desktop compatibility details: `/lyrics` strips YouTube Music video suffixes (`- Topic`, `VEVO`, `Official Music Video`, Japanese `「...」` brackets) and appends word-end `<mm:ss.xx>` timestamps for Mochy Desktop's enhanced LRC parser; Hi-Res candidate lookups run in parallel inside a `7.5s` deadline to stay below Desktop's `10s` request timeout; signed `/audio/:token` URLs carry a `6`-hour TTL for pause and resume.
+
+## Run Locally with Bun
 
 ```powershell
 Copy-Item .env.example .env
-# Điền SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, PROXY_SECRET (và tuỳ chọn MONOCHROME_SERVERS / MONOCHROME_SESSION)
+# Fill in SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, PROXY_SECRET (and optional MONOCHROME_SERVERS / MONOCHROME_SESSION)
 bun install
 bun run start
 ```
 
-Mặc định server lắng nghe tại `http://127.0.0.1:8787`:
+By default the server listens on `http://127.0.0.1:8787`:
 - Manifest: `http://127.0.0.1:8787/manifest.json`
-- Health: `http://127.0.0.1:8787/health`
+- Setup page: `http://127.0.0.1:8787/desktop`
+- Health check: `http://127.0.0.1:8787/health`
 
-Nếu dùng qua HTTP local / LAN / Termux / Tailscale, bật trong Mochy: **Settings → Security & privacy → Allow HTTP**.
+## Self-Host HTTPS with Let's Encrypt
 
-## HTTPS với Let's Encrypt (3 cách)
+Mochy Music prefers HTTPS unless **Allow HTTP** is turned on for local networks. When self-hosting with Bun, pick one of three options.
 
-Mochy Music ưu tiên HTTPS (chỉ cần bật **Allow HTTP** nếu chạy LAN/localhost). Khi tự host bằng Bun, bạn có thể chọn 1 trong 3 cách:
+### Mode 1: Built-in ACME v2 in Bun (no Certbot or Caddy)
 
-### Cách 1: Tự động bằng ACME v2 built-in trong Bun (không cần Certbot/Caddy)
-
-Trỏ DNS domain về máy chủ và mở port `80` + `443`, sau đó thêm vào `.env`:
+Point your domain's DNS to the server, open ports `80` and `443`, and add these variables to `.env`:
 
 ```env
 ACME_DOMAINS=music.example.com
 ACME_EMAIL=you@example.com
-# Nên thử staging trước để tránh rate limit của Let's Encrypt
+# Test against Let's Encrypt staging first to avoid rate limits
 ACME_STAGING=true
 ACME_CERT_DIR=./certs
 ACME_RENEW_DAYS=30
@@ -64,22 +91,22 @@ ACME_HTTP_PORT=80
 HTTPS_PORT=443
 ```
 
-Chạy `bun run start`. Server tự mở HTTP-01 challenge ở port `80`, xin chứng chỉ ECDSA P-256 từ Let's Encrypt, lưu `fullchain.pem`/`privkey.pem`/`account.key` vào `./certs/<domain>/`, chuyển hướng HTTP → HTTPS (`301`), tự gia hạn khi còn `<= 30` ngày và **hot-reload TLS** không cần restart. Sau khi staging chạy ổn, đổi `ACME_STAGING=false`, xoá thư mục `./certs/<domain>/` và chạy lại.
+Run `bun run start`. The server serves the HTTP-01 challenge on port `80`, requests an ECDSA P-256 certificate from Let's Encrypt, writes `fullchain.pem`, `privkey.pem`, and `account.key` into `./certs/<domain>/`, redirects HTTP to HTTPS (`301`), renews certificates with `<= 30` days left, and hot-reloads TLS without restarting. Once staging succeeds, set `ACME_STAGING=false`, delete `./certs/<domain>/`, and start the server again.
 
-### Cách 2: Dùng chứng chỉ Certbot có sẵn (tự reload khi đổi file)
+### Mode 2: Existing Certbot certificates (with hot-reload)
 
 ```env
 TLS_CERT_PATH=/etc/letsencrypt/live/music.example.com/fullchain.pem
 TLS_KEY_PATH=/etc/letsencrypt/live/music.example.com/privkey.pem
 HTTPS_PORT=443
-# Tuỳ chọn: bật HTTP server phục vụ challenge cho `certbot certonly --webroot`
+# Optional: serve HTTP-01 challenges for `certbot certonly --webroot`
 # ACME_WEBROOT=/var/www/certbot
 # ACME_HTTP_PORT=80
 ```
 
-Server tự theo dõi mtime mỗi giờ (và hỗ trợ tín hiệu `SIGHUP` trên Linux/macOS) để hot-reload chứng chỉ mới từ Certbot.
+The server checks certificate mtimes hourly (and handles `SIGHUP` on Linux and macOS) to hot-reload renewed certificates from Certbot.
 
-### Cách 3: Docker Compose + Caddy
+### Mode 3: Docker Compose + Caddy
 
 ```env
 DOMAIN=music.example.com
@@ -89,9 +116,9 @@ DOMAIN=music.example.com
 docker compose up -d --build
 ```
 
-Caddy tự động xin và gia hạn chứng chỉ Let's Encrypt trên port `80`/`443` rồi reverse proxy vào `app:8787`.
+Caddy issues and renews Let's Encrypt certificates on ports `80` and `443` and reverse-proxies traffic to `app:8787`.
 
-## Deploy lên Cloudflare Workers (HTTPS miễn phí)
+## Deploy to Cloudflare Workers
 
 ```powershell
 bunx wrangler login
@@ -102,30 +129,14 @@ bunx wrangler secret put PROXY_SECRET
 bun run deploy
 ```
 
-Để thêm custom Monochrome server vào `manifest.json` (`domains`), sửa `MONOCHROME_SERVERS` trong `wrangler.toml`:
+To expose custom Monochrome servers in `manifest.json` (`domains`), configure `MONOCHROME_SERVERS` in `wrangler.toml`:
 
 ```toml
 [vars]
 MONOCHROME_SERVERS = "conductor|https://conductor.example, hifi|https://hifi.example"
 ```
 
-## Thêm vào Mochy Music
-
-1. Mở Mochy Music → **Settings → Module Manager → Add → Web link**.
-2. Dán URL server (vd: `https://mochy-spotify-monochrome.<subdomain>.workers.dev` hoặc `http://<lan-ip>:8787`).
-3. Bật module và chọn các tuỳ chọn: **Catalog source**, **Spotify market**, **Stream delivery**, **Custom Monochrome server**, **Monochrome session**.
-4. Bấm **Test the module** để kiểm tra toàn bộ pipeline `Search → Stream → Decode`.
-
-## Dùng với Mochy Desktop
-
-Mochy Desktop (`ryukeicii/Mochy-Desktop`, ứng dụng Rust cho Windows/macOS/Linux) hỗ trợ Pxylias qua cả 2 cách:
-1. **Dán link**: vào **Settings > Modules > Add modules**, dán URL server (vd: `https://pxylias.anntuongg.workers.dev`) rồi bấm **Add**.
-2. **Tải file zip**: tải `https://pxylias.anntuongg.workers.dev/pxylias.zip` rồi chọn **Choose a file**. File zip đã bỏ key `pages` của Android để Mochy Desktop đặt đúng vào mục **Sources** (không bị nhận nhầm là Look theme).
-3. **Liên kết Spotify trên máy tính**: mở `/desktop` (hoặc mở thẳng URL server bằng trình duyệt) để xem trạng thái live, copy link, tải `pxylias.zip` và bấm **Connect Spotify account**.
-
-Chi tiết tương thích: bộ lọc `/lyrics` tự dọn tiêu đề MV từ YouTube Music (vd: `- Topic`, `VEVO`, `Official Music Video`, ngoặc Nhật `「...」`) và gắn timestamp kết thúc `<mm:ss.xx>` cho từ cuối cùng; tìm stream Hi-Res chạy song song với budget `7.5s` để nằm gọn dưới timeout `10s` của Desktop; token proxy có TTL `6` giờ cho pause/resume.
-
-## Kiểm thử
+## Testing
 
 ```powershell
 bun test
