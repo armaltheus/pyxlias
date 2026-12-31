@@ -1,4 +1,5 @@
 import {
+  DEFAULT_MONOCHROME_SERVER,
   MODULE_DESCRIPTION,
   MODULE_ID,
   MODULE_NAME,
@@ -20,6 +21,7 @@ import { JukeboxSessionManager, isJukeboxHost } from "./sources/jukebox-auth";
 import { LyricsClient } from "./sources/lyrics";
 import { MonochromeClient, parseMonochromeTrackId } from "./sources/monochrome";
 import { SpotifyClient } from "./sources/spotify";
+import { probeMonochromeTurnstileStatus } from "./sources/turnstile";
 import { buildStoredZip } from "./zip";
 import {
   buildSpotifyAuthorizeUrl,
@@ -288,6 +290,7 @@ export function createRouter(
             banner: `${origin}/banner.jpg`,
             lyrics: `${origin}/lyrics`,
             health: `${origin}/health`,
+            monochromeStatus: `${origin}/status/monochrome`,
             spotifyAuth: `${origin}/auth/spotify`,
             spotifyAuthStatus: `${origin}/auth/spotify/status`,
           },
@@ -295,6 +298,15 @@ export function createRouter(
           {},
           isHead,
         );
+      }
+
+      if (pathname === "/status/monochrome") {
+        const report = await probeMonochromeTurnstileStatus(
+          DEFAULT_MONOCHROME_SERVER.url,
+          reqConfig.monoSession,
+          fetchFn,
+        );
+        return jsonResponse(report, 200, { "Cache-Control": "no-store" }, isHead);
       }
 
       if (pathname === "/pxylias.zip") {
@@ -464,7 +476,11 @@ export function createRouter(
           spotifyAuthMode: authStatus.mode,
           spotifyOAuthConnected: authStatus.oauthConnected,
           spotifyAuthUrl: `${origin}/auth/spotify`,
+          defaultStreamProvider: "jukebox_spectrima",
+          activeBackends: servers.map((s) => ({ name: s.name, kind: s.kind })),
           monochromeServers: servers.map((s) => ({ name: s.name, kind: s.kind })),
+          monochromeOptInOnly: true,
+          monochromeStatusUrl: `${origin}/status/monochrome`,
           monochromeSessionConfigured: Boolean(env.MONOCHROME_SESSION?.trim()),
           spectrimaEnabled: true,
           dolbyAtmosSupported: true,
@@ -499,7 +515,17 @@ export function createRouter(
         }
 
         if (tracks.length === 0 && reqConfig.source !== "spotify") {
-          const mcTracks = await monochrome.searchTracks(query, servers, 15, reqConfig.monoSession);
+          const searchServers =
+            reqConfig.source === "monochrome" &&
+            !servers.some((s) => s.url === DEFAULT_MONOCHROME_SERVER.url)
+              ? [DEFAULT_MONOCHROME_SERVER]
+              : servers;
+          const mcTracks = await monochrome.searchTracks(
+            query,
+            searchServers,
+            15,
+            reqConfig.monoSession,
+          );
           tracks = mcTracks.map((t) => sanitizeTrackArtwork(t, allowedDomains));
         }
 
@@ -582,6 +608,24 @@ export function createRouter(
             servers,
             reqConfig.monoSession,
             reqConfig.atmos,
+          );
+        }
+
+        if (outcome.status === "turnstile_required") {
+          const status = outcome.reason === "monochrome_session_required" ? 401 : 403;
+          return jsonResponse(
+            {
+              error:
+                "Monochrome requires Cloudflare Turnstile human verification at https://monochrome.st. Switch Audio backend to Spectrima or Jukebox, or open monochrome.st in your browser to verify.",
+              turnstileRequired: true,
+              reason: outcome.reason,
+              server: outcome.server,
+              verifyUrl: outcome.verifyUrl,
+              fallbackProviders: ["jukebox_spectrima", "spectrima", "jukebox"],
+            },
+            status,
+            {},
+            isHead,
           );
         }
 

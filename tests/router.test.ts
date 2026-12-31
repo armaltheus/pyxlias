@@ -21,16 +21,18 @@ describe("router end-to-end", () => {
     const manifest = (await manifestRes.json()) as Record<string, unknown>;
     expect(manifest.id).toBe("pxylias");
     expect(manifest.name).toBe("Pxylias");
-    expect(manifest.description).toBe("Pretty sure all is from Monochrome and Spotify.");
+    expect(manifest.description).toBe(
+      "Spotify catalog with Hi-Res FLAC and Dolby Atmos via Spectrima and Jukebox.",
+    );
     expect(manifest.author).toBe("krokei (arma), Antigravity");
-    expect(manifest.version).toBe("1.4.0");
+    expect(manifest.version).toBe("1.5.0");
     expect(manifest.url).toBe("https://mod.example");
     expect(manifest.banner).toBe("banner.jpg");
     expect(manifest.flairs).toEqual(["lossless", "hi-res", "dolby-atmos", "lyrics"]);
     const settings = manifest.settings as Array<{ key: string; default?: string }>;
     expect(settings.find((s) => s.key === "quality")?.default).toBe("HI_RES_LOSSLESS");
     expect(settings.find((s) => s.key === "atmos")?.default).toBe("off");
-    expect(settings.find((s) => s.key === "streamProvider")?.default).toBe("auto");
+    expect(settings.find((s) => s.key === "streamProvider")?.default).toBe("jukebox_spectrima");
     expect(settings.find((s) => s.key === "jukeboxSession")).toBeDefined();
     expect(settings.find((s) => s.key === "market")?.default).toBe("AUTO");
     expect(settings.find((s) => s.key === "lyricsSource")?.default).toBe("auto");
@@ -84,6 +86,7 @@ describe("router end-to-end", () => {
 
     const healthRes = await router.handle(new Request("https://mod.example/health"), {
       ...BASE_ENV,
+      MONOCHROME_SERVERS: "https://monochrome.st",
       MONOCHROME_SESSION: "super-secret-value",
       JUKEBOX_API_KEY: "mk.1800000000.test.supersecretkey",
     });
@@ -94,7 +97,13 @@ describe("router end-to-end", () => {
     const healthJson = JSON.parse(healthText) as Record<string, unknown>;
     expect(healthJson.ok).toBe(true);
     expect(healthJson.id).toBe("pxylias");
-    expect(healthJson.version).toBe("1.4.0");
+    expect(healthJson.version).toBe("1.5.0");
+    expect(healthJson.defaultStreamProvider).toBe("jukebox_spectrima");
+    expect(healthJson.monochromeOptInOnly).toBe(true);
+    expect(healthJson.monochromeStatusUrl).toBe("https://mod.example/status/monochrome");
+    const activeBackends = healthJson.activeBackends as Array<{ name: string }>;
+    expect(activeBackends.map((b) => b.name)).not.toContain("conductor.monochrome.st");
+    expect(activeBackends.map((b) => b.name)).toContain("api.spectrima.org");
     expect(healthJson.spotifyAuthMode).toBe("client_credentials");
     expect(healthJson.spotifyOAuthConnected).toBe(false);
     expect(healthJson.spotifyAuthUrl).toBe("https://mod.example/auth/spotify");
@@ -298,16 +307,42 @@ describe("router end-to-end", () => {
     expect(emptyMeta.status).toBe(404);
   });
 
-  test("returns clean 401 and 429 from /stream", async () => {
+  test("returns Turnstile detection JSON on /status/monochrome and opt-in /stream 401/403, plus 429", async () => {
     const router401 = createRouter({
       fetchFn: async () => Response.json({ error: "SESSION_REQUIRED" }, { status: 401 }),
     });
+    const statusRes = await router401.handle(new Request("https://mod.example/status/monochrome"), {});
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as Record<string, unknown>;
+    expect(statusJson.state).toBe("turnstile_required");
+    expect(statusJson.turnstileRequired).toBe(true);
+    expect(statusJson.verifyUrl).toBe("https://monochrome.st");
+
     const res401 = await router401.handle(
       new Request("https://mod.example/stream/mc%3Aconductor%3Ax%3Aabc?streamProvider=monochrome"),
       {},
     );
     expect(res401.status).toBe(401);
-    expect(((await res401.json()) as { error: string }).error).toContain("session");
+    const body401 = (await res401.json()) as Record<string, unknown>;
+    expect(body401.turnstileRequired).toBe(true);
+    expect(body401.verifyUrl).toBe("https://monochrome.st");
+    expect(String(body401.error)).toContain("Turnstile");
+
+    const router403 = createRouter({
+      fetchFn: async () =>
+        new Response("<html>Just a moment... challenges.cloudflare.com/turnstile</html>", {
+          status: 403,
+          headers: { "Content-Type": "text/html", "cf-mitigated": "challenge" },
+        }),
+    });
+    const res403 = await router403.handle(
+      new Request("https://mod.example/stream/mc%3Aconductor%3Ax%3Aabc?streamProvider=monochrome"),
+      {},
+    );
+    expect(res403.status).toBe(403);
+    const body403 = (await res403.json()) as Record<string, unknown>;
+    expect(body403.turnstileRequired).toBe(true);
+    expect(body403.reason).toBe("cf_mitigated_challenge");
 
     const router429 = createRouter({
       fetchFn: async () => new Response("", { status: 429, headers: { "Retry-After": "11" } }),
@@ -469,6 +504,7 @@ describe("router end-to-end", () => {
     expect(desktopRes.headers.get("content-type")).toContain("text/html");
     const html = await desktopRes.text();
     expect(html).toContain("<header>");
+    expect(html).toContain("<nav");
     expect(html).toContain("<main>");
     expect(html).toContain("<footer>");
     expect(html).toContain('fetchpriority="high"');
@@ -479,6 +515,9 @@ describe("router end-to-end", () => {
     expect(html).toContain("Powered by Jukebox");
     expect(html).toContain("https://jukebox.work");
     expect(html).toContain("Spectrima");
+    expect(html).toContain("Cloudflare Turnstile");
+    expect(html).toContain("Open verification box here");
+    expect(html).toContain("#0E1914");
     expect(html).not.toContain("\u2014");
 
     const rootJsonRes = await router.handle(new Request("https://mod.example/"), BASE_ENV);
@@ -486,6 +525,7 @@ describe("router end-to-end", () => {
     const rootJson = (await rootJsonRes.json()) as Record<string, unknown>;
     expect(rootJson.desktop).toBe("https://mod.example/desktop");
     expect(rootJson.zip).toBe("https://mod.example/pxylias.zip");
+    expect(rootJson.monochromeStatus).toBe("https://mod.example/status/monochrome");
 
     const rootHtmlRes = await router.handle(
       new Request("https://mod.example/", {
@@ -494,6 +534,6 @@ describe("router end-to-end", () => {
       BASE_ENV,
     );
     expect(rootHtmlRes.headers.get("content-type")).toContain("text/html");
-    expect(await rootHtmlRes.text()).toContain("Install in Mochy Desktop");
+    expect(await rootHtmlRes.text()).toContain("Monochrome Cloudflare Turnstile check");
   });
 });

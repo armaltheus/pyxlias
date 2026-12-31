@@ -66,8 +66,10 @@ describe("MonochromeClient", () => {
       fetchFn: async () => Response.json({ error: "SESSION_REQUIRED" }, { status: 401 }),
     });
     expect(await client401.openStream("x:1", "conductor", "LOSSLESS", [server])).toEqual({
-      status: "session_required",
+      status: "turnstile_required",
       server: "conductor.monochrome.st",
+      reason: "monochrome_session_required",
+      verifyUrl: "https://monochrome.st",
     });
 
     const client429 = new MonochromeClient({

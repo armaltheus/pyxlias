@@ -9,10 +9,16 @@ import type {
   QualityTier,
   StreamOpenResult,
   TrackMatchQuery,
+  TurnstileDetection,
 } from "../types";
 import { isJukeboxHost } from "./jukebox-auth";
+import {
+  MONOCHROME_VERIFY_URL,
+  detectCloudflareTurnstile,
+  isMonochromeHost,
+} from "./turnstile";
 
-const USER_AGENT = "Pxylias/1.4";
+const USER_AGENT = "Pxylias/1.5";
 const BASE_HEADERS = { Accept: "application/json", "User-Agent": USER_AGENT };
 const STREAM_HEADERS = { "User-Agent": USER_AGENT };
 const RELAY_HEADERS = { ...BASE_HEADERS, "X-Relay-Client": "relay/2" };
@@ -384,7 +390,7 @@ export class MonochromeClient {
     path: string,
     fallbackMonoSession?: string,
     headers: Record<string, string> = BASE_HEADERS,
-  ): Promise<{ status: number; data: T | null; retryAfterS?: number }> {
+  ): Promise<{ status: number; data: T | null; retryAfterS?: number; turnstile?: TurnstileDetection }> {
     const initialSession = await this.resolveSession(server, fallbackMonoSession, false);
     const res = await this.getJson<T>(appendSession(`${server.url}${path}`, initialSession), headers);
     if (res.status === 401 && isJukeboxHost(server.url) && this.sessionResolver) {
@@ -396,7 +402,10 @@ export class MonochromeClient {
     return res;
   }
 
-  private async getJson<T>(url: string, headers: Record<string, string> = BASE_HEADERS): Promise<{ status: number; data: T | null; retryAfterS?: number }> {
+  private async getJson<T>(
+    url: string,
+    headers: Record<string, string> = BASE_HEADERS,
+  ): Promise<{ status: number; data: T | null; retryAfterS?: number; turnstile?: TurnstileDetection }> {
     let res: Response;
     const label = (() => {
       try {
@@ -420,12 +429,23 @@ export class MonochromeClient {
       console.error("[monochrome] 429:", label);
       return { status: 429, data: null, retryAfterS: parseRetryAfter(res.headers.get("retry-after")) };
     }
+
+    const rawText = await res.text().catch(() => "");
+    const turnstile = detectCloudflareTurnstile(res, rawText, url);
+
     if (!res.ok) {
       console.error("[monochrome] HTTP", res.status, label);
-      return { status: res.status, data: null };
+      return { status: res.status, data: null, turnstile: turnstile.detected ? turnstile : undefined };
     }
-    const data = (await res.json().catch(() => null)) as T | null;
-    if (data === null) {
+
+    if (turnstile.detected) {
+      return { status: res.status, data: null, turnstile };
+    }
+
+    let data: T | null = null;
+    try {
+      data = JSON.parse(rawText) as T;
+    } catch {
       console.error("[monochrome] invalid JSON:", label);
     }
     return { status: res.status, data };
@@ -676,10 +696,16 @@ export class MonochromeClient {
         continue;
       }
 
-      // Preserve the most actionable failure so callers see session/rate-limit requirements.
-      if (result.status === "session_required") {
+      // Preserve the most actionable failure so callers see Turnstile/session/rate-limit requirements.
+      if (result.status === "turnstile_required") {
         bestFailure = result;
-      } else if (result.status === "rate_limited" && bestFailure.status !== "session_required") {
+      } else if (result.status === "session_required" && bestFailure.status !== "turnstile_required") {
+        bestFailure = result;
+      } else if (
+        result.status === "rate_limited" &&
+        bestFailure.status !== "turnstile_required" &&
+        bestFailure.status !== "session_required"
+      ) {
         bestFailure = result;
       } else if (result.status === "failed" && bestFailure.status === "not_found") {
         bestFailure = result;
@@ -760,11 +786,16 @@ export class MonochromeClient {
               if (streamQualityTier(bestOk, atmos) >= targetTier) return bestOk;
               continue;
             }
-            if (result.status === "session_required") {
+            if (result.status === "turnstile_required") {
               bestFailure = result;
               stoppedForServer = true;
+            } else if (result.status === "session_required") {
+              if (bestFailure.status !== "turnstile_required") bestFailure = result;
+              stoppedForServer = true;
             } else if (result.status === "rate_limited") {
-              if (bestFailure.status !== "session_required") bestFailure = result;
+              if (bestFailure.status !== "turnstile_required" && bestFailure.status !== "session_required") {
+                bestFailure = result;
+              }
               stoppedForServer = true;
             } else if (result.status === "failed" && bestFailure.status === "not_found") {
               bestFailure = result;
@@ -785,13 +816,20 @@ export class MonochromeClient {
               continue;
             }
 
-            if (result.status === "session_required") {
+            if (result.status === "turnstile_required") {
               bestFailure = result;
               stoppedForServer = true;
               break;
             }
+            if (result.status === "session_required") {
+              if (bestFailure.status !== "turnstile_required") bestFailure = result;
+              stoppedForServer = true;
+              break;
+            }
             if (result.status === "rate_limited") {
-              if (bestFailure.status !== "session_required") bestFailure = result;
+              if (bestFailure.status !== "turnstile_required" && bestFailure.status !== "session_required") {
+                bestFailure = result;
+              }
               stoppedForServer = true;
               break;
             }
@@ -879,7 +917,23 @@ export class MonochromeClient {
             continue;
           }
         }
+        if (res.turnstile?.detected) {
+          return {
+            status: "turnstile_required",
+            server: server.name,
+            reason: res.turnstile.reason ?? "monochrome_session_required",
+            verifyUrl: res.turnstile.verifyUrl ?? MONOCHROME_VERIFY_URL,
+          };
+        }
         return { status: "session_required", server: server.name };
+      }
+      if (res.turnstile?.detected) {
+        return {
+          status: "turnstile_required",
+          server: server.name,
+          reason: res.turnstile.reason ?? "turnstile_html",
+          verifyUrl: res.turnstile.verifyUrl ?? MONOCHROME_VERIFY_URL,
+        };
       }
       if (res.status === 429) {
         return { status: "rate_limited", retryAfterS: res.retryAfterS ?? 5 };
@@ -974,6 +1028,14 @@ export class MonochromeClient {
       session,
     );
     const res = await this.getJson<ConductorPlayResponse>(playUrl);
+    if (res.turnstile?.detected) {
+      return {
+        status: "turnstile_required",
+        server: server.name,
+        reason: res.turnstile.reason ?? "turnstile_html",
+        verifyUrl: res.turnstile.verifyUrl ?? MONOCHROME_VERIFY_URL,
+      };
+    }
     if (res.status === 401) return { status: "session_required", server: server.name };
     if (res.status === 429) return { status: "rate_limited", retryAfterS: res.retryAfterS ?? 5 };
     if (!res.data?.url) return null;
@@ -1019,6 +1081,14 @@ export class MonochromeClient {
       session,
     );
     const probe = await probeAudioStream(listenUrl, STREAM_HEADERS, this.fetchFn);
+    if (probe.status === 401 && isMonochromeHost(server.url)) {
+      return {
+        status: "turnstile_required",
+        server: server.name,
+        reason: "monochrome_session_required",
+        verifyUrl: MONOCHROME_VERIFY_URL,
+      };
+    }
     if (probe.status === 401) return { status: "session_required", server: server.name };
     if (probe.status === 429) return { status: "rate_limited", retryAfterS: probe.retryAfterS ?? 5 };
     if (probe.status === 404) return { status: "not_found" };
@@ -1045,6 +1115,14 @@ export class MonochromeClient {
   ): Promise<StreamOpenResult> {
     const streamUrl = withSession(`${server.url}/track/${encodeURIComponent(rawTrackId)}`, server.url, session);
     const probe = await probeAudioStream(streamUrl, STREAM_HEADERS, this.fetchFn);
+    if (probe.status === 401 && isMonochromeHost(server.url)) {
+      return {
+        status: "turnstile_required",
+        server: server.name,
+        reason: "monochrome_session_required",
+        verifyUrl: MONOCHROME_VERIFY_URL,
+      };
+    }
     if (probe.status === 401) return { status: "session_required", server: server.name };
     if (probe.status === 429) return { status: "rate_limited", retryAfterS: probe.retryAfterS ?? 5 };
     if (probe.status === 404) return { status: "not_found" };

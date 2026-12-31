@@ -6,6 +6,11 @@ import {
 } from "../src/config";
 import { JukeboxSessionManager, isJukeboxHost } from "../src/sources/jukebox-auth";
 import { MonochromeClient } from "../src/sources/monochrome";
+import {
+  MONOCHROME_VERIFY_URL,
+  detectCloudflareTurnstile,
+  probeMonochromeTurnstileStatus,
+} from "../src/sources/turnstile";
 import type { Env, KvNamespaceLike } from "../src/types";
 import { makeFlacHeader } from "./flac.test";
 
@@ -35,24 +40,31 @@ describe("Spectrima & Jukebox server presets", () => {
     expect(parseMonochromeServers("https://api.spectrima.org")[0]).toEqual(SPECTRIMA_SERVER);
     expect(parseMonochromeServers("https://jukebox.work")[0]).toEqual(JUKEBOX_SERVER);
 
-    const autoNoJukebox = parseMonochromeServers(undefined, undefined, {
-      streamProvider: "auto",
+    const autoNoJukebox = parseMonochromeServers("https://monochrome.st", undefined, {
+      streamProvider: "jukebox_spectrima",
       jukeboxConfigured: false,
       includeDefaultBackends: true,
     });
     expect(autoNoJukebox.map((s) => s.url)).toEqual([
       "https://api.spectrima.org/api",
-      "https://conductor.monochrome.st",
     ]);
 
-    const autoWithJukebox = parseMonochromeServers(undefined, undefined, {
-      streamProvider: "auto",
+    const autoWithJukebox = parseMonochromeServers("https://monochrome.st", undefined, {
+      streamProvider: "jukebox_spectrima",
       jukeboxConfigured: true,
       includeDefaultBackends: true,
     });
     expect(autoWithJukebox.map((s) => s.url)).toEqual([
       "https://api.jukebox.work",
       "https://api.spectrima.org/api",
+    ]);
+
+    const optInMono = parseMonochromeServers(undefined, undefined, {
+      streamProvider: "monochrome",
+      jukeboxConfigured: true,
+      includeDefaultBackends: true,
+    });
+    expect(optInMono.map((s) => s.url)).toEqual([
       "https://conductor.monochrome.st",
     ]);
 
@@ -308,5 +320,86 @@ describe("JukeboxSessionManager", () => {
     expect(result.status).toBe("ok");
     expect(renewedCount).toBe(1);
     expect(seenUrls.some((u) => u.includes("mono-secret"))).toBe(false);
+  });
+});
+
+describe("Cloudflare Turnstile detection", () => {
+  test("detects cf-mitigated header, Turnstile HTML, and Monochrome 401", () => {
+    const resHeader = new Response("challenged", {
+      status: 403,
+      headers: { "cf-mitigated": "challenge" },
+    });
+    expect(detectCloudflareTurnstile(resHeader, "", "https://conductor.monochrome.st/v2/play/x:1")).toMatchObject({
+      detected: true,
+      reason: "cf_mitigated_challenge",
+      verifyUrl: MONOCHROME_VERIFY_URL,
+    });
+
+    const resHtml = new Response("<html><title>Just a moment...</title><script src='https://challenges.cloudflare.com/turnstile/v0/api.js'></script></html>", {
+      status: 403,
+      headers: { "Content-Type": "text/html" },
+    });
+    expect(
+      detectCloudflareTurnstile(
+        resHtml,
+        "<html><title>Just a moment...</title><script src='https://challenges.cloudflare.com/turnstile/v0/api.js'></script></html>",
+        "https://conductor.monochrome.st/v2/play/x:1",
+      ),
+    ).toMatchObject({
+      detected: true,
+      reason: "turnstile_html",
+      verifyUrl: MONOCHROME_VERIFY_URL,
+    });
+
+    const res401Mono = new Response(JSON.stringify({ error: "SESSION_REQUIRED" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(
+      detectCloudflareTurnstile(res401Mono, '{"error":"SESSION_REQUIRED"}', "https://conductor.monochrome.st/v2/play/x:1"),
+    ).toMatchObject({
+      detected: true,
+      reason: "monochrome_session_required",
+    });
+
+    expect(
+      detectCloudflareTurnstile(res401Mono, '{"error":"SESSION_REQUIRED"}', "https://api.jukebox.work/v2/play/x:1").detected,
+    ).toBe(false);
+  });
+
+  test("probeMonochromeTurnstileStatus covers turnstile_required, session_active, rate_limited, and unreachable", async () => {
+    const turnstileReport = await probeMonochromeTurnstileStatus(
+      "https://conductor.monochrome.st",
+      undefined,
+      async () => new Response('{"error":"SESSION_REQUIRED"}', { status: 401 }),
+    );
+    expect(turnstileReport.state).toBe("turnstile_required");
+    expect(turnstileReport.turnstileRequired).toBe(true);
+    expect(turnstileReport.verifyUrl).toBe(MONOCHROME_VERIFY_URL);
+
+    const activeReport = await probeMonochromeTurnstileStatus(
+      "https://conductor.monochrome.st",
+      "good-session",
+      async () => new Response("", { status: 404 }),
+    );
+    expect(activeReport.state).toBe("session_active");
+    expect(activeReport.turnstileRequired).toBe(false);
+
+    const rateReport = await probeMonochromeTurnstileStatus(
+      "https://conductor.monochrome.st",
+      "good-session",
+      async () => new Response("", { status: 429 }),
+    );
+    expect(rateReport.state).toBe("rate_limited");
+
+    const downReport = await probeMonochromeTurnstileStatus(
+      "https://conductor.monochrome.st",
+      undefined,
+      async () => {
+        throw new Error("timeout");
+      },
+    );
+    expect(downReport.state).toBe("unreachable");
+    expect(downReport.ok).toBe(false);
   });
 });

@@ -1,3 +1,4 @@
+import { isMonochromeHost } from "./sources/turnstile";
 import type {
   Env,
   LyricsSourceMode,
@@ -12,8 +13,8 @@ import type {
 
 export const MODULE_ID = "pxylias";
 export const MODULE_NAME = "Pxylias";
-export const MODULE_DESCRIPTION = "Pretty sure all is from Monochrome and Spotify.";
-export const MODULE_VERSION = "1.4.0";
+export const MODULE_DESCRIPTION = "Spotify catalog with Hi-Res FLAC and Dolby Atmos via Spectrima and Jukebox.";
+export const MODULE_VERSION = "1.5.0";
 
 export const DEFAULT_ALLOWED_DOMAINS = [
   "i.scdn.co",
@@ -48,8 +49,13 @@ export const DEFAULT_MONOCHROME_SERVER: MonochromeServer = {
 
 const VALID_KINDS = new Set<MonochromeKind>(["conductor", "streamer", "relay", "hifi"]);
 const VALID_QUALITIES = new Set<QualityTier>(["LOSSLESS", "HI_RES_LOSSLESS", "HIGH", "LOW"]);
-const VALID_SOURCES = new Set<SourceMode>(["auto", "spotify", "monochrome"]);
-const VALID_STREAM_PROVIDERS = new Set<StreamProviderMode>(["auto", "spectrima", "jukebox", "monochrome"]);
+const VALID_SOURCES = new Set<SourceMode>(["auto", "spotify", "conductor", "monochrome"]);
+const VALID_STREAM_PROVIDERS = new Set<StreamProviderMode>([
+  "jukebox_spectrima",
+  "spectrima",
+  "jukebox",
+  "monochrome",
+]);
 const VALID_STREAM_MODES = new Set<StreamMode>(["proxy", "direct"]);
 const VALID_LYRICS_SOURCES = new Set<LyricsSourceMode>(["auto", "lastwave", "megalobiz", "lyricsovh"]);
 const ATMOS_ON_WORDS = /^(auto|on|1|true|yes|always)$/i;
@@ -142,7 +148,8 @@ export function parseMonochromeServers(
 
   const candidates: MonochromeServer[] = [];
   if (opts?.includeDefaultBackends) {
-    const provider = opts.streamProvider ?? "auto";
+    const provider = opts.streamProvider ?? "jukebox_spectrima";
+    const envCustomNonMonochrome = envParsedServers.filter((s) => !isMonochromeHost(s.url));
     if (provider === "spectrima") {
       candidates.push(...overrideServers, SPECTRIMA_SERVER);
     } else if (provider === "jukebox") {
@@ -150,12 +157,12 @@ export function parseMonochromeServers(
     } else if (provider === "monochrome") {
       candidates.push(...overrideServers, ...envParsedServers, DEFAULT_MONOCHROME_SERVER);
     } else {
+      // Default to Jukebox (when configured) and Spectrima, excluding Monochrome hosts.
       candidates.push(
         ...overrideServers,
-        ...envParsedServers,
+        ...envCustomNonMonochrome,
         ...(opts.jukeboxConfigured ? [JUKEBOX_SERVER] : []),
         SPECTRIMA_SERVER,
-        DEFAULT_MONOCHROME_SERVER,
       );
     }
   } else {
@@ -277,12 +284,18 @@ export function parseRequestConfig(url: URL, env: Env): RequestConfig {
 
   const atmos = ATMOS_ON_WORDS.test((url.searchParams.get("atmos") || "").trim());
 
-  const rawStreamProvider = (url.searchParams.get("streamProvider") || "auto").trim().toLowerCase();
+  const rawStreamProvider = (url.searchParams.get("streamProvider") || "jukebox_spectrima")
+    .trim()
+    .toLowerCase();
+  const normalizedProvider =
+    rawStreamProvider === "" || rawStreamProvider === "auto"
+      ? "jukebox_spectrima"
+      : rawStreamProvider;
   const streamProvider: StreamProviderMode = VALID_STREAM_PROVIDERS.has(
-    rawStreamProvider as StreamProviderMode,
+    normalizedProvider as StreamProviderMode,
   )
-    ? (rawStreamProvider as StreamProviderMode)
-    : "auto";
+    ? (normalizedProvider as StreamProviderMode)
+    : "jukebox_spectrima";
 
   const monochromeServer = url.searchParams.get("monochromeServer")?.trim() || undefined;
   const querySession = url.searchParams.get("monoSession")?.trim();
@@ -362,11 +375,11 @@ export function buildManifest(env: Env, origin?: string): Record<string, unknown
     { type: "heading", text: "Sessions", size: 18 },
     {
       type: "text",
-      text: "Spectrima works without a session for Hi-Res FLAC and Dolby Atmos. Only paste a Monochrome or Jukebox session if you select those backends.",
+      text: "Spectrima and Jukebox are the default backends. Spectrima needs no session for Hi-Res FLAC and Dolby Atmos. Monochrome is opt-in and requires manual Cloudflare Turnstile verification on monochrome.st.",
     },
     { type: "button", text: "Open Monochrome", link: "https://monochrome.st" },
-    { type: "setting", key: "monoSession" },
     { type: "setting", key: "jukeboxSession" },
+    { type: "setting", key: "monoSession" },
   );
 
   const manifest: Record<string, unknown> = {
@@ -422,27 +435,27 @@ export function buildManifest(env: Env, origin?: string): Record<string, unknown
         key: "streamProvider",
         label: "Audio backend",
         type: "select",
-        default: "auto",
+        default: "jukebox_spectrima",
         options: [
           {
-            value: "auto",
-            label: "Auto (Jukebox + Spectrima + Monochrome)",
-            description: "Use Jukebox when keyed, Spectrima for open Hi-Res and Atmos, fallback Monochrome",
+            value: "jukebox_spectrima",
+            label: "Jukebox + Spectrima (Default)",
+            description: "Force Jukebox (when keyed) and Spectrima for Hi-Res FLAC and Dolby Atmos, no Monochrome",
           },
           {
             value: "spectrima",
-            label: "Spectrima",
-            description: "Hi-Res FLAC and Dolby Atmos via api.spectrima.org",
+            label: "Spectrima only",
+            description: "Force Hi-Res FLAC and Dolby Atmos via api.spectrima.org",
           },
           {
             value: "jukebox",
-            label: "Jukebox",
-            description: "Conductor API via api.jukebox.work (requires key or session)",
+            label: "Jukebox only",
+            description: "Force api.jukebox.work (requires JUKEBOX_API_KEY or session)",
           },
           {
             value: "monochrome",
-            label: "Monochrome",
-            description: "Stream via conductor.monochrome.st or custom servers",
+            label: "Monochrome (Opt-in)",
+            description: "Use conductor.monochrome.st (requires Cloudflare Turnstile session)",
           },
         ],
       },
@@ -454,18 +467,18 @@ export function buildManifest(env: Env, origin?: string): Record<string, unknown
         options: [
           {
             value: "auto",
-            label: "Spotify + Monochrome",
-            description: "Search Spotify when configured (fallback Monochrome), stream lossless from Monochrome",
+            label: "Spotify + Spectrima/Jukebox",
+            description: "Search Spotify when configured (fallback Spectrima/Jukebox), stream from selected audio backend",
           },
           {
             value: "spotify",
             label: "Spotify Catalog",
-            description: "Search Spotify catalog only, match & stream via Monochrome",
+            description: "Search Spotify catalog only, match and stream via selected audio backend",
           },
           {
-            value: "monochrome",
-            label: "Monochrome Direct",
-            description: "Search and stream directly from Monochrome",
+            value: "conductor",
+            label: "Audio Backend Direct",
+            description: "Search and stream directly from Jukebox or Spectrima",
           },
         ],
       },

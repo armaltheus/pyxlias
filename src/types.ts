@@ -53,8 +53,8 @@ export interface ExecutionContextLike {
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export type QualityTier = "LOSSLESS" | "HI_RES_LOSSLESS" | "HIGH" | "LOW";
-export type SourceMode = "auto" | "spotify" | "monochrome";
-export type StreamProviderMode = "auto" | "spectrima" | "jukebox" | "monochrome";
+export type SourceMode = "auto" | "spotify" | "conductor" | "monochrome";
+export type StreamProviderMode = "jukebox_spectrima" | "spectrima" | "jukebox" | "monochrome";
 export type StreamMode = "proxy" | "direct";
 export type LyricsSourceMode = "auto" | "lastwave" | "megalobiz" | "lyricsovh";
 export type MonochromeKind = "conductor" | "streamer" | "relay" | "hifi";
@@ -139,6 +139,32 @@ export interface StreamProbeResult {
   contentType?: string;
 }
 
+export type TurnstileReason =
+  | "cf_mitigated_challenge"
+  | "turnstile_html"
+  | "monochrome_session_required";
+
+export interface TurnstileDetection {
+  detected: boolean;
+  reason?: TurnstileReason;
+  status?: number;
+  server?: string;
+  verifyUrl?: string;
+  message?: string;
+}
+
+export interface MonochromeStatusReport {
+  ok: boolean;
+  state: "session_active" | "turnstile_required" | "rate_limited" | "unreachable";
+  turnstileRequired: boolean;
+  reason?: TurnstileReason;
+  httpStatus: number;
+  server: string;
+  verifyUrl: string;
+  message: string;
+  checkedAt: string;
+}
+
 export type StreamOpenResult =
   | {
       status: "ok";
@@ -152,6 +178,7 @@ export type StreamOpenResult =
       atmos?: boolean;
       bitrate?: number;
     }
+  | { status: "turnstile_required"; server: string; reason: TurnstileReason; verifyUrl: string }
   | { status: "session_required"; server: string }
   | { status: "rate_limited"; retryAfterS: number }
   | { status: "not_found" }
