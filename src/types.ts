@@ -167,6 +167,17 @@ export interface MonochromeStatusReport {
   checkedAt: string;
 }
 
+export interface ProxyReopenMeta {
+  id: string;
+  q: QualityTier;
+  a?: boolean;
+  p?: StreamProviderMode;
+  ms?: string;
+  srv?: string;
+  rid?: string;
+  m?: string;
+}
+
 export type StreamOpenResult =
   | {
       status: "ok";
@@ -179,6 +190,8 @@ export type StreamOpenResult =
       bitDepth?: number;
       atmos?: boolean;
       bitrate?: number;
+      serverUrl?: string;
+      rid?: string;
     }
   | { status: "turnstile_required"; server: string; reason: TurnstileReason; verifyUrl: string }
   | { status: "session_required"; server: string }
@@ -226,6 +239,8 @@ export interface BackendHealthEntry {
   lastLatencyMs?: number;
   lastStatusCode?: number;
   lastError?: string;
+  successCount?: number;
+  failureCount?: number;
   updatedAtMs: number;
 }
 

@@ -2,7 +2,7 @@
 
 > *Spotify catalog with Hi-Res FLAC and Dolby Atmos via Spectrima and Jukebox.*
 
-Mochy Web Module (`v1.6.0`) for Mochy Music (Android) and Mochy Desktop (`ryukeicii/Mochy-Desktop`). Defaults to Jukebox (when keyed), Spectrima, and cached live HiFi peers with health-aware rotation, circuit-breaker cooldowns, and Cloudflare Workers Cron (`*/20 * * * *`) session maintenance.
+Mochy Web Module (`v1.7.0`) for Mochy Music (Android) and Mochy Desktop (`ryukeicii/Mochy-Desktop`). Defaults to Jukebox (when keyed), Spectrima, and cached live HiFi peers with health-aware rotation, self-healing audio proxying, circuit-breaker cooldowns, and Cloudflare Workers Cron (`*/20 * * * *`) session maintenance.
 
 - Main page & Desktop setup: `https://pxylias.anntuongg.workers.dev`
 - Desktop package: `https://pxylias.anntuongg.workers.dev/pxylias.zip`
@@ -12,9 +12,10 @@ Mochy Web Module (`v1.6.0`) for Mochy Music (Android) and Mochy Desktop (`ryukei
 ## Features
 
 - Forces `jukebox_spectrima` by default so playback never calls `conductor.monochrome.st` unless you select `rotate_all` (with a Monochrome session) or `monochrome`.
-- Rotates healthy backends with round-robin balancing by latency bucket, `429` `Retry-After` cooldowns, exponential backoff on `5xx`, and `5`-minute Turnstile skips (never penalizing `404`).
-- Shields Spotify search with a `429` cooldown circuit breaker and multi-isolate `AUTH_KV` OAuth sync so `/search` falls straight through to Conductor backends instead of stalling.
-- Runs Workers Cron every 20 minutes to proactively refresh Spotify OAuth, renew Jukebox sessions (single session per key, 30m early), sync the live HiFi uptime pool, and record backend health in `AUTH_KV`.
+- Rotates healthy backends with round-robin balancing by latency bucket, `429` `Retry-After` cooldowns, exponential backoff on `5xx`, and `5`-minute Turnstile skips (never penalizing `404`), while tracking per-backend success and failure counts.
+- Self-heals `/audio/:token` playback by synthesizing `Content-Length` on `206` responses, retrying transient `5xx` drops, re-opening fresh streams on `410`/`403`/`404`/`5xx` via `failed={rid}` or alternate backends, and caching healed URLs across Range chunks in memory and `AUTH_KV`.
+- Shares Spotify `429` cooldown state across Workers isolates in `AUTH_KV` and applies multi-pass fallback queries on `/search` so strict Conductor search does not trigger empty-result misses.
+- Runs Workers Cron every 20 minutes to proactively refresh Spotify OAuth, renew Jukebox sessions (single session per key, 30m early), sync the live HiFi uptime pool (clearing stale dead peers), and record backend health in `AUTH_KV`.
 - Streams lossless, 24-bit Hi-Res FLAC (`STREAMINFO`-probed), and Dolby Atmos (`eac3-joc`) with MPEG-H 3D / AC-4 fallback to stereo FLAC, plus an HMAC-SHA256 signed `Range` proxy (6-hour TTL).
 - Fetches synced lyrics from Lastwave (`clashgram.org`), Megalobiz (LRC), and Lyrics.ovh (plain text), with YouTube title cleanup for Mochy Desktop.
 

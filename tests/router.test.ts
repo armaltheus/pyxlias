@@ -25,7 +25,7 @@ describe("router end-to-end", () => {
       "Spotify catalog with Hi-Res FLAC and Dolby Atmos via Spectrima and Jukebox.",
     );
     expect(manifest.author).toBe("krokei (arma), Antigravity");
-    expect(manifest.version).toBe("1.6.0");
+    expect(manifest.version).toBe("1.7.0");
     expect(manifest.url).toBe("https://mod.example");
     expect(manifest.banner).toBe("banner.jpg");
     expect(manifest.flairs).toEqual(["lossless", "hi-res", "dolby-atmos", "lyrics"]);
@@ -99,7 +99,8 @@ describe("router end-to-end", () => {
     const healthJson = JSON.parse(healthText) as Record<string, unknown>;
     expect(healthJson.ok).toBe(true);
     expect(healthJson.id).toBe("pxylias");
-    expect(healthJson.version).toBe("1.6.0");
+    expect(healthJson.version).toBe("1.7.0");
+    expect(healthJson.selfHealingProxy).toBe(true);
     expect(healthJson.defaultStreamProvider).toBe("jukebox_spectrima");
     expect(Array.isArray(healthJson.backendHealth)).toBe(true);
     expect(healthJson.spotifyRateLimit).toEqual({ searchCoolingS: 0, apiCoolingS: 0 });
@@ -540,5 +541,59 @@ describe("router end-to-end", () => {
     );
     expect(rootHtmlRes.headers.get("content-type")).toContain("text/html");
     expect(await rootHtmlRes.text()).toContain("Monochrome Cloudflare Turnstile check");
+  });
+
+  test("self-heals /audio/:token end-to-end on upstream 410 by reopening with failed={rid}", async () => {
+    const flacBytes = makeFlacHeader(44100, 16);
+    const seenPlayUrls: string[] = [];
+    let staleNodeAudioCalls = 0;
+
+    const router = createRouter({
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.includes("api.spectrima.org/api/v2/play/")) {
+          seenPlayUrls.push(url);
+          if (url.includes("failed=rid-stale")) {
+            return Response.json({ url: "https://node2.example/healed.flac", rid: "rid-fresh" });
+          }
+          return Response.json({ url: "https://node1.example/stale.flac", rid: "rid-stale" });
+        }
+        if (url.includes("/v2/report/")) return new Response("", { status: 204 });
+        if (url === "https://node1.example/stale.flac") {
+          staleNodeAudioCalls++;
+          // Succeed during initial probe, then return 410 when client streams through /audio/:token.
+          if (staleNodeAudioCalls === 1) {
+            return new Response(flacBytes as BodyInit, { status: 206, headers: { "Content-Type": "audio/flac" } });
+          }
+          return new Response("expired", { status: 410 });
+        }
+        if (url === "https://node2.example/healed.flac") {
+          return new Response(flacBytes.subarray(0, 10) as BodyInit, {
+            status: 206,
+            headers: {
+              "Content-Type": "audio/flac",
+              "Content-Range": "bytes 0-9/42",
+            },
+          });
+        }
+        return new Response("", { status: 404 });
+      },
+    });
+
+    const streamRes = await router.handle(
+      new Request("https://mod.example/stream/mc%3Aconductor%3Ax%3Aheal1?streamProvider=spectrima"),
+      BASE_ENV,
+    );
+    expect(streamRes.status).toBe(200);
+    const streamBody = (await streamRes.json()) as { url: string };
+
+    const audioRes = await router.handle(
+      new Request(streamBody.url, { headers: { Range: "bytes=0-9" } }),
+      BASE_ENV,
+    );
+    expect(audioRes.status).toBe(206);
+    expect(audioRes.headers.get("content-length")).toBe("10");
+    expect(audioRes.headers.get("x-pxylias-healed")).toBe("1");
+    expect(seenPlayUrls.some((u) => u.includes("failed=rid-stale"))).toBe(true);
   });
 });

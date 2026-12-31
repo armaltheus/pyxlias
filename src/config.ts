@@ -14,7 +14,7 @@ import type {
 export const MODULE_ID = "pxylias";
 export const MODULE_NAME = "Pxylias";
 export const MODULE_DESCRIPTION = "Spotify catalog with Hi-Res FLAC and Dolby Atmos via Spectrima and Jukebox.";
-export const MODULE_VERSION = "1.6.0";
+export const MODULE_VERSION = "1.7.0";
 
 export const DEFAULT_ALLOWED_DOMAINS = [
   "i.scdn.co",

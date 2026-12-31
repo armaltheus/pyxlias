@@ -7,9 +7,10 @@ import {
   KV_MAINTENANCE_KEY,
   fetchLiveHifiPool,
   resetHifiPoolMemoryCache,
+  saveCachedHifiPool,
 } from "../src/sources/backend-health";
 import { MonochromeClient } from "../src/sources/monochrome";
-import { SpotifyClient } from "../src/sources/spotify";
+import { KV_SPOTIFY_RL_SEARCH_KEY, SpotifyClient } from "../src/sources/spotify";
 import type { Env, KvNamespaceLike, MonochromeServer } from "../src/types";
 import { makeFlacHeader } from "./flac.test";
 
@@ -301,6 +302,62 @@ describe("Live HiFi pool & scheduled maintenance", () => {
     expect(savedMaint).not.toContain("fakekey12345");
     expect(savedMaint).not.toContain("mono-sess-expired");
     expect(savedMaint).not.toContain("jb-cron-sess");
+    resetHifiPoolMemoryCache();
+  });
+
+  test("shares Spotify 429 search cooldown via AUTH_KV (TTL >= 60) across isolates", async () => {
+    const kv = makeMemoryKv();
+    const ttls: Array<number | undefined> = [];
+    const origPut = kv.put.bind(kv);
+    kv.put = async (key, value, options) => {
+      if (key === KV_SPOTIFY_RL_SEARCH_KEY) ttls.push(options?.expirationTtl);
+      return origPut(key, value, options);
+    };
+    const env: Env = { SPOTIFY_CLIENT_ID: "cid", SPOTIFY_CLIENT_SECRET: "csec", AUTH_KV: kv };
+    let searchHits = 0;
+    const mockFetch = async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === "https://accounts.spotify.com/api/token") {
+        return Response.json({ access_token: "sp-tok", expires_in: 3600 });
+      }
+      if (url.includes("/v1/search")) {
+        searchHits++;
+        return new Response("", { status: 429, headers: { "Retry-After": "20" } });
+      }
+      return new Response("", { status: 404 });
+    };
+
+    const iso1 = new SpotifyClient(mockFetch);
+    expect(await iso1.searchTracks("test", "US", 5, env)).toEqual([]);
+    expect(searchHits).toBe(1);
+    expect(ttls[0]).toBeGreaterThanOrEqual(60);
+    expect(kv.store.has(KV_SPOTIFY_RL_SEARCH_KEY)).toBe(true);
+
+    // Fresh isolate reads KV cooldown and skips calling Spotify API.
+    const iso2 = new SpotifyClient(mockFetch);
+    expect(await iso2.searchTracks("another", "US", 5, env)).toEqual([]);
+    expect(searchHits).toBe(1);
+    const rl = await iso2.hydrateRateLimitState(env);
+    expect(rl.searchCoolingS).toBeGreaterThan(0);
+  });
+
+  test("runScheduledMaintenance clears stale cached HiFi pool on empty HTTP 200 uptime response", async () => {
+    resetHifiPoolMemoryCache();
+    const kv = makeMemoryKv();
+    const env: Env = { HIFI_UPTIME_URL: "https://uptime.example/empty.json", AUTH_KV: kv };
+    await saveCachedHifiPool(env, [{ url: "https://stale.example", kind: "hifi", name: "stale.example" }]);
+
+    const report = await runScheduledMaintenance(env, {
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === "https://uptime.example/empty.json") {
+          return Response.json({ api: [], streaming: [] });
+        }
+        return Response.json({ tracks: [] });
+      },
+    });
+    expect(report.hifiPool).toEqual({ fetched: true, count: 0 });
+    expect(JSON.parse(kv.store.get(KV_HIFI_POOL_KEY) ?? "null")).toEqual([]);
     resetHifiPoolMemoryCache();
   });
 });

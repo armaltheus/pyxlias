@@ -19,7 +19,7 @@ import {
   isMonochromeHost,
 } from "./turnstile";
 
-const USER_AGENT = "Pxylias/1.6";
+const USER_AGENT = "Pxylias/1.7";
 const BASE_HEADERS = { Accept: "application/json", "User-Agent": USER_AGENT };
 const STREAM_HEADERS = { "User-Agent": USER_AGENT };
 const RELAY_HEADERS = { ...BASE_HEADERS, "X-Relay-Client": "relay/2" };
@@ -36,7 +36,65 @@ const SESSION_HOSTS = new Set([
 const VALID_KINDS = new Set<MonochromeKind>(["conductor", "streamer", "relay", "hifi"]);
 const RELAY_ARTIST_SPLIT = /(?<! )&(?! )/;
 const MAX_PLAY_ATTEMPTS = 3;
-const MATCH_DEADLINE_MS = 7500;
+const MATCH_DEADLINE_MS = 9500;
+const SEARCH_DEADLINE_MS = 5500;
+
+export interface OpenStreamOptions {
+  excludeServerUrl?: string;
+  initialFailedRid?: string;
+  retryDelayMs?: number;
+}
+
+function delayMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function deprioritizeServer(servers: MonochromeServer[], excludeUrl?: string): MonochromeServer[] {
+  if (!excludeUrl || servers.length <= 1) return servers;
+  const preferred: MonochromeServer[] = [];
+  const excluded: MonochromeServer[] = [];
+  for (const s of servers) {
+    if (s.url === excludeUrl) {
+      excluded.push(s);
+    } else {
+      preferred.push(s);
+    }
+  }
+  return preferred.length > 0 ? [...preferred, ...excluded] : servers;
+}
+
+export function buildSearchFallbackQueries(query: string, explicitTitle?: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const queries: string[] = [];
+  const seen = new Set<string>();
+  const push = (candidate: string | undefined): void => {
+    if (!candidate || queries.length >= 3) return;
+    const clean = candidate.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    queries.push(clean);
+  };
+
+  push(trimmed);
+  if (explicitTitle?.trim()) {
+    push(coreTitle(explicitTitle) || explicitTitle.trim());
+  }
+  push(coreTitle(trimmed));
+  if (/[^\x00-\x7f]/.test(trimmed)) {
+    push(foldText(trimmed));
+  }
+  const words = trimmed.split(/\s+/);
+  if (words.length >= 5) {
+    push(words.slice(2).join(" "));
+  } else if (words.length === 4) {
+    push(words.slice(1).join(" "));
+  }
+  return queries.slice(0, 3);
+}
 
 interface RawConductorTrack {
   id?: string | number;
@@ -501,18 +559,31 @@ export class MonochromeClient {
     servers: MonochromeServer[],
     limit = 15,
     session?: string,
+    opts: { fallbackTitle?: string } = {},
   ): Promise<MochyTrack[]> {
-    const trimmed = query.trim();
-    if (!trimmed) return [];
+    const queries = buildSearchFallbackQueries(query, opts.fallbackTitle);
+    if (queries.length === 0) return [];
     const capped = Math.min(25, Math.max(1, limit));
     const ranked = this.health
       ? this.health.rankServers(servers, { skipTurnstile: servers.length > 1 })
       : servers;
-    const timeoutMs = ranked.length > 1 ? 4500 : 8000;
+    const startedAt = Date.now();
 
-    for (const server of ranked) {
-      const tracks = await this.searchOnServer(server, trimmed, capped, session, timeoutMs);
-      if (tracks.length > 0) return tracks;
+    for (let i = 0; i < queries.length; i++) {
+      const q = queries[i];
+      if (i > 0 && Date.now() - startedAt >= SEARCH_DEADLINE_MS) break;
+      const remainingMs = Math.max(2000, SEARCH_DEADLINE_MS - (Date.now() - startedAt));
+      const timeoutMs =
+        ranked.length > 1
+          ? Math.min(3500, remainingMs)
+          : i === 0
+            ? 8000
+            : Math.min(5000, remainingMs);
+
+      for (const server of ranked) {
+        const tracks = await this.searchOnServer(server, q, capped, session, timeoutMs);
+        if (tracks.length > 0) return tracks;
+      }
     }
     return [];
   }
@@ -740,11 +811,15 @@ export class MonochromeClient {
     servers: MonochromeServer[],
     session?: string,
     atmos = false,
+    opts: OpenStreamOptions = {},
   ): Promise<StreamOpenResult> {
     const ordered = orderServers(servers, preferredKind);
-    const ranked = this.health
-      ? this.health.rankServers(ordered, { skipTurnstile: ordered.length > 1 })
-      : ordered;
+    const ranked = deprioritizeServer(
+      this.health
+        ? this.health.rankServers(ordered, { skipTurnstile: ordered.length > 1 })
+        : ordered,
+      opts.excludeServerUrl,
+    );
     const deadlineMs = Date.now() + MATCH_DEADLINE_MS;
     let bestOk: Extract<StreamOpenResult, { status: "ok" }> | null = null;
     let bestFailure: StreamOpenResult = { status: "not_found" };
@@ -757,6 +832,8 @@ export class MonochromeClient {
       const result = await this.openOnServer(server, rawTrackId, quality, session, atmos, {
         playTimeoutMs,
         probeTimeoutMs,
+        initialFailedRid: server.url === opts.excludeServerUrl ? opts.initialFailedRid : undefined,
+        retryDelayMs: opts.retryDelayMs,
       });
       this.recordStreamOutcome(server, result, Date.now() - opStartedAt);
 
@@ -794,6 +871,7 @@ export class MonochromeClient {
     servers: MonochromeServer[],
     session?: string,
     atmos = false,
+    opts: OpenStreamOptions = {},
   ): Promise<StreamOpenResult> {
     const leadArtist = target.artists[0] ?? "";
     const titleCore = coreTitle(target.title) || target.title;
@@ -814,9 +892,12 @@ export class MonochromeClient {
     const targetTier = atmos ? 5 : preferHiRes ? 4 : 3;
     const startedAt = Date.now();
     const deadlineMs = startedAt + MATCH_DEADLINE_MS;
-    const rankedServers = this.health
-      ? this.health.rankServers(servers, { skipTurnstile: servers.length > 1 })
-      : servers;
+    const rankedServers = deprioritizeServer(
+      this.health
+        ? this.health.rankServers(servers, { skipTurnstile: servers.length > 1 })
+        : servers,
+      opts.excludeServerUrl,
+    );
     let bestOk: Extract<StreamOpenResult, { status: "ok" }> | null = null;
     let bestFailure: StreamOpenResult = { status: "not_found" };
 
@@ -853,6 +934,8 @@ export class MonochromeClient {
         const timeouts = {
           playTimeoutMs: rankedServers.length > 1 ? Math.max(2500, Math.min(4500, remainingMs)) : 10_000,
           probeTimeoutMs: rankedServers.length > 1 ? Math.max(2000, Math.min(3500, remainingMs)) : 8000,
+          initialFailedRid: server.url === opts.excludeServerUrl ? opts.initialFailedRid : undefined,
+          retryDelayMs: opts.retryDelayMs,
         };
 
         if (preferParallel && candidates.length > 1) {
@@ -947,7 +1030,12 @@ export class MonochromeClient {
     quality: QualityTier,
     session?: string,
     atmos = false,
-    timeouts: { playTimeoutMs?: number; probeTimeoutMs?: number } = {},
+    timeouts: {
+      playTimeoutMs?: number;
+      probeTimeoutMs?: number;
+      initialFailedRid?: string;
+      retryDelayMs?: number;
+    } = {},
   ): Promise<StreamOpenResult> {
     if (server.kind === "conductor") {
       return this.openConductor(server, rawTrackId, quality, session, atmos, timeouts);
@@ -982,7 +1070,12 @@ export class MonochromeClient {
     quality: QualityTier,
     session?: string,
     atmos = false,
-    timeouts: { playTimeoutMs?: number; probeTimeoutMs?: number } = {},
+    timeouts: {
+      playTimeoutMs?: number;
+      probeTimeoutMs?: number;
+      initialFailedRid?: string;
+      retryDelayMs?: number;
+    } = {},
   ): Promise<StreamOpenResult> {
     const playTimeoutMs = timeouts.playTimeoutMs ?? 10_000;
     const probeTimeoutMs = timeouts.probeTimeoutMs ?? 8000;
@@ -990,7 +1083,7 @@ export class MonochromeClient {
     let atmosActive = Boolean(atmos && q === "lossless");
     let activeSession = await this.resolveSession(server, session, false);
     let retriedAuth = false;
-    let failedRid: string | undefined;
+    let failedRid: string | undefined = timeouts.initialFailedRid;
 
     for (let attempt = 0; attempt < MAX_PLAY_ATTEMPTS; attempt++) {
       const qsParts = [`q=${q}`];
@@ -1034,12 +1127,16 @@ export class MonochromeClient {
         return { status: "rate_limited", retryAfterS: res.retryAfterS ?? 5 };
       }
       if (res.status === 404 && attempt === 0) {
-        return this.tryConductorListen(server, rawTrackId, q, q === "lossless", activeSession);
+        return this.tryConductorListen(server, rawTrackId, q, q === "lossless", activeSession, probeTimeoutMs);
       }
       if (res.status === 404) {
         return { status: "not_found" };
       }
       if (!res.data?.url) {
+        if ((res.status === 0 || res.status >= 500) && attempt + 1 < MAX_PLAY_ATTEMPTS) {
+          await delayMs(timeouts.retryDelayMs ?? 200);
+          continue;
+        }
         return { status: "failed", reason: `${server.name} returned HTTP ${res.status || "offline"}` };
       }
 
@@ -1079,6 +1176,8 @@ export class MonochromeClient {
             quality: "DOLBY_ATMOS",
             atmos: true,
             bitrate: typeof res.data.bitrate === "number" ? res.data.bitrate : undefined,
+            serverUrl: server.url,
+            ...(rid ? { rid } : {}),
           };
         }
         const codec = probe.flac ? "FLAC" : probe.codec ?? (q === "lossless" ? "FLAC" : "AAC");
@@ -1097,6 +1196,8 @@ export class MonochromeClient {
           quality: label,
           sampleRate: probe.flac?.sampleRate,
           bitDepth: probe.flac?.bitsPerSample,
+          serverUrl: server.url,
+          ...(rid ? { rid } : {}),
         };
       }
 
@@ -1150,7 +1251,12 @@ export class MonochromeClient {
     const rid = res.data.rid;
 
     const started = Date.now();
-    const probe = await probeAudioStream(audioUrl, STREAM_HEADERS, this.fetchFn);
+    const probe = await probeAudioStream(
+      audioUrl,
+      STREAM_HEADERS,
+      this.fetchFn,
+      timeouts.probeTimeoutMs ?? 8000,
+    );
     const elapsedMs = Math.max(0, Date.now() - started);
 
     if (probe.status === 429) {
@@ -1171,6 +1277,8 @@ export class MonochromeClient {
       quality: probe.flac?.hiRes ? "HI_RES_LOSSLESS" : probe.flac ? "LOSSLESS" : "HIGH",
       sampleRate: probe.flac?.sampleRate,
       bitDepth: probe.flac?.bitsPerSample,
+      serverUrl: server.url,
+      ...(rid ? { rid } : {}),
     };
   }
 
@@ -1180,12 +1288,13 @@ export class MonochromeClient {
     q: "low" | "high" | "lossless",
     wantFlac: boolean,
     session?: string,
+    probeTimeoutMs = 8000,
   ): Promise<StreamOpenResult> {
     const listenUrl = appendSession(
       `${server.url}/listen/${encodeURIComponent(rawTrackId)}?q=${q}`,
       session,
     );
-    const probe = await probeAudioStream(listenUrl, STREAM_HEADERS, this.fetchFn);
+    const probe = await probeAudioStream(listenUrl, STREAM_HEADERS, this.fetchFn, probeTimeoutMs);
     if (probe.status === 401 && isMonochromeHost(server.url)) {
       return {
         status: "turnstile_required",
@@ -1209,6 +1318,7 @@ export class MonochromeClient {
       quality: probe.flac?.hiRes ? "HI_RES_LOSSLESS" : probe.flac ? "LOSSLESS" : q.toUpperCase(),
       sampleRate: probe.flac?.sampleRate,
       bitDepth: probe.flac?.bitsPerSample,
+      serverUrl: server.url,
     };
   }
 
@@ -1242,6 +1352,7 @@ export class MonochromeClient {
       quality: probe.flac?.hiRes ? "HI_RES_LOSSLESS" : probe.flac ? "LOSSLESS" : quality,
       sampleRate: probe.flac?.sampleRate,
       bitDepth: probe.flac?.bitsPerSample,
+      serverUrl: server.url,
     };
   }
 
@@ -1303,6 +1414,7 @@ export class MonochromeClient {
       quality: flac?.hiRes ? "HI_RES_LOSSLESS" : "LOSSLESS",
       sampleRate: flac?.sampleRate,
       bitDepth: flac?.bitsPerSample,
+      serverUrl: server.url,
     };
   }
 
@@ -1321,6 +1433,9 @@ export class MonochromeClient {
             ? ["HIGH", "LOW"]
             : ["LOW"];
 
+    let sawServerFailure = false;
+    let lastFailStatus = 0;
+
     for (const q of qualities) {
       const res = await this.getJson<Record<string, unknown>>(
         `${server.url}/track/?id=${encodeURIComponent(rawTrackId)}&quality=${encodeURIComponent(q)}`,
@@ -1329,6 +1444,11 @@ export class MonochromeClient {
       );
       if (res.status === 429) return { status: "rate_limited", retryAfterS: res.retryAfterS ?? 5 };
       if (res.status === 404) return { status: "not_found" };
+      if (res.status === 0 || res.status >= 500) {
+        sawServerFailure = true;
+        lastFailStatus = res.status;
+        break;
+      }
       if (!res.data) continue;
 
       const streamUrl = decodeHifiManifestUrl(res.data);
@@ -1341,7 +1461,13 @@ export class MonochromeClient {
         timeouts.probeTimeoutMs ?? 8000,
       );
       if (probe.status === 429) return { status: "rate_limited", retryAfterS: probe.retryAfterS ?? 5 };
-      if (!probe.ok) continue;
+      if (!probe.ok) {
+        if (probe.status === 0 || probe.status >= 500) {
+          sawServerFailure = true;
+          lastFailStatus = probe.status;
+        }
+        continue;
+      }
 
       const codec = probe.flac ? "FLAC" : probe.codec ?? (q === "HIGH" || q === "LOW" ? "AAC" : "FLAC");
       const format = probe.flac ? "flac" : probe.format ?? (q === "HIGH" || q === "LOW" ? "m4a" : "flac");
@@ -1354,9 +1480,13 @@ export class MonochromeClient {
         quality: probe.flac?.hiRes ? "HI_RES_LOSSLESS" : probe.flac ? "LOSSLESS" : q,
         sampleRate: probe.flac?.sampleRate,
         bitDepth: probe.flac?.bitsPerSample,
+        serverUrl: server.url,
       };
     }
 
+    if (sawServerFailure) {
+      return { status: "failed", reason: `${server.name} returned HTTP ${lastFailStatus || "offline"}` };
+    }
     return { status: "not_found" };
   }
 }

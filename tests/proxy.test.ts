@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { createProxyToken, handleAudioProxy, isAllowedUpstreamUrl, verifyProxyToken } from "../src/proxy";
+import {
+  createProxyToken,
+  handleAudioProxy,
+  isAllowedUpstreamUrl,
+  resetReopenedUrlCache,
+  verifyProxyToken,
+} from "../src/proxy";
 
 const SECRET = "test-secret-key-for-hmac-sha256-signing";
 
@@ -178,5 +184,169 @@ describe("proxy", () => {
     expect(res.headers.get("content-length")).toBe("20739999");
     expect(res.headers.get("accept-ranges")).toBe("bytes");
     expect((await res.arrayBuffer()).byteLength).toBe(0);
+  });
+
+  test("synthesizes Content-Length from Content-Range on 206 when upstream omits it", async () => {
+    const chunk = new TextEncoder().encode("0123456789");
+    const token = await createProxyToken(
+      { u: "https://cdn.example.org/chunked.flac", exp: Math.floor(Date.now() / 1000) + 600 },
+      SECRET,
+    );
+    const res = await handleAudioProxy(
+      new Request(`https://worker.example/audio/${token}`, { headers: { Range: "bytes=0-9" } }),
+      token,
+      SECRET,
+      new Set(),
+      async () =>
+        new Response(chunk as BodyInit, {
+          status: 206,
+          headers: {
+            "Content-Type": "audio/flac",
+            "Content-Range": "bytes 0-9/1000",
+          },
+        }),
+    );
+    expect(res.status).toBe(206);
+    expect(res.headers.get("content-length")).toBe("10");
+    expect(res.headers.get("accept-ranges")).toBe("bytes");
+  });
+
+  test("retries once on transient 503 and returns 206 on second try", async () => {
+    let calls = 0;
+    const token = await createProxyToken(
+      { u: "https://cdn.example.org/flaky.flac", exp: Math.floor(Date.now() / 1000) + 600 },
+      SECRET,
+    );
+    const res = await handleAudioProxy(
+      new Request(`https://worker.example/audio/${token}`, { headers: { Range: "bytes=0-3" } }),
+      token,
+      SECRET,
+      new Set(),
+      async () => {
+        calls++;
+        if (calls === 1) return new Response("busy", { status: 503 });
+        return new Response("fLaC", {
+          status: 206,
+          headers: {
+            "Content-Type": "audio/flac",
+            "Content-Range": "bytes 0-3/42",
+          },
+        });
+      },
+      { retryDelayMs: 0 },
+    );
+    expect(calls).toBe(2);
+    expect(res.status).toBe(206);
+    expect(res.headers.get("content-length")).toBe("4");
+  });
+
+  test("self-heals on upstream 410 and 403, rejects SSRF reopen target, and caches healed URL", async () => {
+    resetReopenedUrlCache();
+    const token = await createProxyToken(
+      {
+        u: "https://dead.example.org/expired.flac",
+        exp: Math.floor(Date.now() / 1000) + 600,
+        r: { id: "mc:conductor:x:1", q: "LOSSLESS", p: "jukebox_spectrima", srv: "https://a.example", rid: "r1" },
+      },
+      SECRET,
+    );
+    let reopenCalls = 0;
+    const seenUrls: string[] = [];
+    const mockFetch = async (input: string | URL | Request) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes("dead.example.org")) {
+        return new Response("expired", { status: 410 });
+      }
+      return new Response("ABCD", {
+        status: 206,
+        headers: {
+          "Content-Type": "audio/flac",
+          "Content-Range": "bytes 0-3/100",
+        },
+      });
+    };
+
+    const opts = {
+      retryDelayMs: 0,
+      reopen: async () => {
+        reopenCalls++;
+        return { url: "https://fresh.example.org/healed.flac" };
+      },
+    };
+
+    const r1 = await handleAudioProxy(
+      new Request(`https://worker.example/audio/${token}`, { headers: { Range: "bytes=0-3" } }),
+      token,
+      SECRET,
+      new Set(),
+      mockFetch,
+      opts,
+    );
+    expect(r1.status).toBe(206);
+    expect(r1.headers.get("x-pxylias-healed")).toBe("1");
+    expect(r1.headers.get("content-length")).toBe("4");
+    expect(reopenCalls).toBe(1);
+
+    // Second Range request hits cached healed URL directly without calling reopen again.
+    const r2 = await handleAudioProxy(
+      new Request(`https://worker.example/audio/${token}`, { headers: { Range: "bytes=4-7" } }),
+      token,
+      SECRET,
+      new Set(),
+      mockFetch,
+      opts,
+    );
+    expect(r2.status).toBe(206);
+    expect(r2.headers.get("x-pxylias-healed")).toBe("1");
+    expect(reopenCalls).toBe(1);
+    expect(seenUrls.slice(-1)[0]).toBe("https://fresh.example.org/healed.flac");
+
+    // 403 triggers reopen, but SSRF private URL is rejected.
+    const token403 = await createProxyToken(
+      {
+        u: "https://dead.example.org/forbidden.flac",
+        exp: Math.floor(Date.now() / 1000) + 600,
+        r: { id: "mc:conductor:x:2", q: "HIGH" },
+      },
+      SECRET,
+    );
+    const r3 = await handleAudioProxy(
+      new Request(`https://worker.example/audio/${token403}`),
+      token403,
+      SECRET,
+      new Set(),
+      async () => new Response("denied", { status: 403 }),
+      {
+        retryDelayMs: 0,
+        reopen: async () => ({ url: "http://127.0.0.1/secret.flac" }),
+      },
+    );
+    expect(r3.status).toBe(502);
+    resetReopenedUrlCache();
+  });
+
+  test("roundtrips valid reopen metadata and rejects invalid r field in verifyProxyToken", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const goodToken = await createProxyToken(
+      {
+        u: "https://cdn.example.org/track.flac",
+        exp,
+        r: { id: "sp:abc", q: "HI_RES_LOSSLESS", a: true, p: "rotate_all", m: "VN" },
+      },
+      SECRET,
+    );
+    const verified = await verifyProxyToken(goodToken, SECRET);
+    expect(verified?.r).toEqual({ id: "sp:abc", q: "HI_RES_LOSSLESS", a: true, p: "rotate_all", m: "VN" });
+
+    const badToken = await createProxyToken(
+      {
+        u: "https://cdn.example.org/track.flac",
+        exp,
+        r: { id: "", q: "LOSSLESS" } as never,
+      },
+      SECRET,
+    );
+    expect(await verifyProxyToken(badToken, SECRET)).toBeNull();
   });
 });

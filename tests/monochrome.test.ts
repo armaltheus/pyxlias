@@ -385,4 +385,104 @@ describe("MonochromeClient", () => {
     expect(seenQueries.length).toBeGreaterThanOrEqual(2);
     expect(seenQueries).toContain("dung lam trai tim anh dau");
   });
+
+  test("openConductor retries transient /v2/play 502 and sends initialFailedRid on attempt 0", async () => {
+    const flacBytes = makeFlacHeader(44100, 16);
+    const seenUrls: string[] = [];
+    const server: MonochromeServer = {
+      url: "https://api.spectrima.org/api",
+      kind: "conductor",
+      name: "api.spectrima.org",
+    };
+    let playAttempts = 0;
+    const client = new MonochromeClient({
+      fetchFn: async (input) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.includes("/v2/play/")) {
+          playAttempts++;
+          if (playAttempts === 1) return new Response("bad gateway", { status: 502 });
+          return Response.json({ url: "https://cdn.example/retry.flac", rid: "rid-new" });
+        }
+        if (url.includes("/v2/report/")) return new Response("", { status: 204 });
+        if (url === "https://cdn.example/retry.flac") {
+          return new Response(flacBytes as BodyInit, { status: 206, headers: { "Content-Type": "audio/flac" } });
+        }
+        return new Response("", { status: 404 });
+      },
+    });
+    const result = await client.openStream("x:r1", "conductor", "LOSSLESS", [server], undefined, false, {
+      excludeServerUrl: server.url,
+      initialFailedRid: "rid-old",
+      retryDelayMs: 0,
+    });
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") {
+      expect(result.serverUrl).toBe(server.url);
+      expect(result.rid).toBe("rid-new");
+    }
+    expect(playAttempts).toBe(2);
+    expect(seenUrls[0]).toContain("failed=rid-old");
+  });
+
+  test("openHifi returns failed (not not_found) on 504 so health registry marks peer degraded", async () => {
+    const { BackendHealthRegistry } = await import("../src/sources/backend-health");
+    const health = new BackendHealthRegistry();
+    const hifi: MonochromeServer = { url: "https://hifi-dead.example", kind: "hifi", name: "hifi-dead.example" };
+    let calls = 0;
+    const client = new MonochromeClient({
+      health,
+      fetchFn: async () => {
+        calls++;
+        return new Response("timeout", { status: 504 });
+      },
+    });
+    const res = await client.openStream("99", "hifi", "HI_RES_LOSSLESS", [hifi]);
+    expect(res.status).toBe("failed");
+    expect(calls).toBe(1);
+    expect(health.getSnapshot([hifi])[0].state).toBe("degraded");
+  });
+
+  test("searchTracks multi-pass fallback recovers shortened query and fallbackTitle", async () => {
+    const seen: string[] = [];
+    const server: MonochromeServer = {
+      url: "https://api.spectrima.org/api",
+      kind: "conductor",
+      name: "api.spectrima.org",
+    };
+    const client = new MonochromeClient({
+      fetchFn: async (input) => {
+        const q = new URL(String(input)).searchParams.get("q") ?? "";
+        seen.push(q);
+        if (q === "Mang Tien Ve Cho Me") {
+          return Response.json({
+            tracks: [{ trackId: "x:mv1", title: "Mang Tiền Về Cho Mẹ", artistNames: ["Đen"], duration: 400_000 }],
+          });
+        }
+        return Response.json({ tracks: [] });
+      },
+    });
+    const tracks = await client.searchTracks("Den Vau Mang Tien Ve Cho Me", [server], 10);
+    expect(tracks).toHaveLength(1);
+    expect(seen).toEqual(["Den Vau Mang Tien Ve Cho Me", "Mang Tien Ve Cho Me"]);
+
+    seen.length = 0;
+    const client2 = new MonochromeClient({
+      fetchFn: async (input) => {
+        const q = new URL(String(input)).searchParams.get("q") ?? "";
+        seen.push(q);
+        if (q === "custom song title") {
+          return Response.json({
+            tracks: [{ trackId: "x:t2", title: "Custom Song Title", artistNames: ["Singer"], duration: 200_000 }],
+          });
+        }
+        return Response.json({ tracks: [] });
+      },
+    });
+    const tracks2 = await client2.searchTracks("Artist Custom Song Title", [server], 10, undefined, {
+      fallbackTitle: "Custom Song Title (Official Video)",
+    });
+    expect(tracks2).toHaveLength(1);
+    expect(seen).toContain("custom song title");
+  });
 });

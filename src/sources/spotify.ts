@@ -126,6 +126,9 @@ function normalizeWebTrack(
   };
 }
 
+export const KV_SPOTIFY_RL_SEARCH_KEY = "spotify:rl:search:v1";
+export const KV_SPOTIFY_RL_API_KEY = "spotify:rl:api:v1";
+
 export class SpotifyClient {
   private readonly fetchFn: FetchLike;
   private readonly fallbackStore: SpotifyTokenStore;
@@ -136,6 +139,9 @@ export class SpotifyClient {
   private oauthForbiddenUntilMs = 0;
   private searchRateLimitedUntilMs = 0;
   private apiRateLimitedUntilMs = 0;
+  private lastSearchRlSyncMs = 0;
+  private lastApiRlSyncMs = 0;
+  private readonly rlSyncIntervalMs = 15_000;
   private inflightApp: Promise<string | null> | null = null;
   private inflightOAuth: Promise<SpotifyOAuthTokenRecord | null> | null = null;
   private readonly trackCache = new Map<string, SpotifyTrackInfo>();
@@ -205,6 +211,65 @@ export class SpotifyClient {
     }
     this.cachedOAuth = null;
     return null;
+  }
+
+  private async syncRateLimitFromKv(isSearch: boolean, env: Env, force = false): Promise<void> {
+    if (!env.AUTH_KV) return;
+    const now = Date.now();
+    const localUntil = isSearch ? this.searchRateLimitedUntilMs : this.apiRateLimitedUntilMs;
+    const lastSync = isSearch ? this.lastSearchRlSyncMs : this.lastApiRlSyncMs;
+    if (!force && (localUntil > now || now - lastSync < this.rlSyncIntervalMs)) {
+      return;
+    }
+    if (isSearch) {
+      this.lastSearchRlSyncMs = now;
+    } else {
+      this.lastApiRlSyncMs = now;
+    }
+
+    const key = isSearch ? KV_SPOTIFY_RL_SEARCH_KEY : KV_SPOTIFY_RL_API_KEY;
+    const raw = await env.AUTH_KV.get(key).catch(() => null);
+    if (!raw) return;
+
+    let untilMs = 0;
+    try {
+      const parsed = JSON.parse(raw) as { untilMs?: unknown } | number;
+      if (typeof parsed === "number") {
+        untilMs = parsed;
+      } else if (parsed && typeof parsed === "object" && typeof parsed.untilMs === "number") {
+        untilMs = parsed.untilMs;
+      }
+    } catch {
+      untilMs = Number(raw);
+    }
+    if (Number.isFinite(untilMs) && untilMs > now) {
+      if (isSearch) {
+        this.searchRateLimitedUntilMs = Math.max(this.searchRateLimitedUntilMs, untilMs);
+      } else {
+        this.apiRateLimitedUntilMs = Math.max(this.apiRateLimitedUntilMs, untilMs);
+      }
+    }
+  }
+
+  private async persistRateLimitToKv(
+    isSearch: boolean,
+    untilMs: number,
+    waitS: number,
+    env: Env,
+  ): Promise<void> {
+    if (!env.AUTH_KV) return;
+    const key = isSearch ? KV_SPOTIFY_RL_SEARCH_KEY : KV_SPOTIFY_RL_API_KEY;
+    await env.AUTH_KV.put(key, JSON.stringify({ untilMs }), {
+      expirationTtl: Math.max(60, Math.ceil(waitS)),
+    }).catch(() => undefined);
+  }
+
+  async hydrateRateLimitState(env: Env): Promise<{ searchCoolingS: number; apiCoolingS: number }> {
+    await Promise.all([
+      this.syncRateLimitFromKv(true, env, true),
+      this.syncRateLimitFromKv(false, env, true),
+    ]);
+    return this.getRateLimitState();
   }
 
   getRateLimitState(): { searchCoolingS: number; apiCoolingS: number } {
@@ -448,6 +513,7 @@ export class SpotifyClient {
     if (!url.startsWith(API_BASE)) return null;
 
     const isSearch = url.startsWith(`${API_BASE}/search`);
+    await this.syncRateLimitFromKv(isSearch, env);
     const now = Date.now();
     if (isSearch && now < this.searchRateLimitedUntilMs) return null;
     if (!isSearch && now < this.apiRateLimitedUntilMs) return null;
@@ -516,6 +582,7 @@ export class SpotifyClient {
         } else {
           this.apiRateLimitedUntilMs = until;
         }
+        await this.persistRateLimitToKv(isSearch, until, waitS, env);
         console.error("[spotify] apiGet 429 cooldown", waitS + "s", new URL(url).pathname);
       } else if (res) {
         console.error("[spotify] apiGet HTTP", res.status, new URL(url).pathname);

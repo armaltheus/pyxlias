@@ -9,7 +9,7 @@ import {
   BackendHealthRegistry,
   DEFAULT_HIFI_UPTIME_URL,
   KV_MAINTENANCE_KEY,
-  fetchLiveHifiPool,
+  fetchLiveHifiPoolStatus,
   saveCachedHifiPool,
 } from "./sources/backend-health";
 import { JukeboxSessionManager } from "./sources/jukebox-auth";
@@ -80,10 +80,11 @@ export async function runScheduledMaintenance(
     }
   }
 
-  // 3. Sync live HiFi uptime pool (filtered to valid public HTTPS hosts).
+  // 3. Sync live HiFi uptime pool (clearing stale peers when uptime returns empty).
   const uptimeUrl = env.HIFI_UPTIME_URL?.trim() || DEFAULT_HIFI_UPTIME_URL;
-  const liveHifi = await fetchLiveHifiPool(uptimeUrl, fetchFn);
-  const hifiFetched = liveHifi.length > 0;
+  const hifiResult = await fetchLiveHifiPoolStatus(uptimeUrl, fetchFn);
+  const hifiFetched = hifiResult.ok;
+  const liveHifi = hifiResult.servers;
   if (hifiFetched) {
     await saveCachedHifiPool(env, liveHifi);
   }

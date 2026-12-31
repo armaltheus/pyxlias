@@ -16,7 +16,12 @@ import {
 import { getBannerJpeg } from "./banner";
 import { renderDesktopPageHtml } from "./desktop-page";
 import { getIconPng } from "./icon";
-import { createProxyToken, handleAudioProxy, resolveProxySecret } from "./proxy";
+import {
+  createProxyToken,
+  handleAudioProxy,
+  resolveProxySecret,
+  type ReopenStreamTarget,
+} from "./proxy";
 import {
   BackendHealthRegistry,
   KV_MAINTENANCE_KEY,
@@ -42,11 +47,14 @@ import type {
   MochyMetadataResponse,
   MochyStreamResponse,
   MochyTrack,
+  ProxyReopenMeta,
   QualityTier,
   SpotifyTokenStore,
   SpotifyTrackInfo,
   TlsHealthInfo,
 } from "./types";
+
+const KV_REOPEN_PREFIX = "audio:healed:v1:";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -225,7 +233,104 @@ export function createRouter(
         }
         const secret = resolveProxySecret(env.PROXY_SECRET);
         const customHosts = extractCustomHosts(env);
-        return handleAudioProxy(req, token, secret, customHosts, fetchFn);
+        const kvKey = (sigKey: string): string => `${KV_REOPEN_PREFIX}${sigKey.slice(0, 24)}`;
+
+        return handleAudioProxy(req, token, secret, customHosts, fetchFn, {
+          getCachedHealed: async (sigKey) => {
+            if (!env.AUTH_KV) return null;
+            const raw = await env.AUTH_KV.get(kvKey(sigKey)).catch(() => null);
+            if (!raw) return null;
+            try {
+              const parsed = JSON.parse(raw) as ReopenStreamTarget;
+              return parsed && typeof parsed.url === "string" ? parsed : null;
+            } catch {
+              return null;
+            }
+          },
+          putCachedHealed: (sigKey, target) => {
+            if (!env.AUTH_KV) return;
+            const task = env.AUTH_KV.put(kvKey(sigKey), JSON.stringify(target), {
+              expirationTtl: 300,
+            }).catch(() => undefined);
+            if (ctx) {
+              ctx.waitUntil(task);
+            }
+          },
+          reopen: async (meta, failedStatus) => {
+            await health.hydrateFromKv(env);
+            const liveHifiPool = await loadCachedHifiPool(env);
+            const combinedEnvServers = [env.BACKEND_SERVERS, env.MONOCHROME_SERVERS]
+              .filter((s): s is string => Boolean(s && s.trim()))
+              .join(",");
+            const jukeboxSession = env.JUKEBOX_SESSION?.trim() || undefined;
+            const monoSession = env.MONOCHROME_SESSION?.trim() || undefined;
+            const jukeboxConfigured = Boolean(env.JUKEBOX_API_KEY?.trim() || jukeboxSession);
+            const servers = parseMonochromeServers(combinedEnvServers || undefined, meta.ms, {
+              streamProvider: meta.p ?? "jukebox_spectrima",
+              jukeboxConfigured,
+              monochromeSessionConfigured: Boolean(monoSession),
+              includeDefaultBackends: true,
+              extraBackends: liveHifiPool,
+            });
+            if (meta.srv) {
+              const failedServer = servers.find((s) => s.url === meta.srv);
+              if (failedServer) {
+                health.recordFailure(
+                  failedServer,
+                  failedStatus || 502,
+                  `audio proxy HTTP ${failedStatus || "error"}`,
+                );
+              }
+            }
+
+            const monochrome = new MonochromeClient({
+              fetchFn,
+              waitUntil: ctx ? (p) => ctx.waitUntil(p) : undefined,
+              health,
+              sessionResolver: (server, opts) =>
+                jukeboxAuth.getSession(env, server.url, jukeboxSession, opts),
+            });
+
+            const reopenOpts = {
+              excludeServerUrl: meta.srv,
+              initialFailedRid: meta.rid,
+            };
+            let outcome;
+            if (meta.id.startsWith("sp:")) {
+              const market = await resolveEffectiveMarket(meta.m || "AUTO", env, spotify);
+              const spTrack = await spotify.getTrack(meta.id.slice(3), market, env);
+              if (!spTrack) return null;
+              outcome = await monochrome.matchAndOpenStream(
+                {
+                  title: spTrack.title,
+                  artists: spTrack.artists,
+                  album: spTrack.album,
+                  durationMs: spTrack.durationMs > 0 ? spTrack.durationMs : undefined,
+                  isrc: spTrack.isrc,
+                },
+                meta.q,
+                servers,
+                monoSession,
+                Boolean(meta.a),
+                reopenOpts,
+              );
+            } else {
+              const { kind, rawId } = parseMonochromeTrackId(meta.id);
+              outcome = await monochrome.openStream(
+                rawId,
+                kind,
+                meta.q,
+                servers,
+                monoSession,
+                Boolean(meta.a),
+                reopenOpts,
+              );
+            }
+            ctx?.waitUntil(health.persistToKv(env));
+            if (outcome.status !== "ok") return null;
+            return { url: outcome.streamUrl, headers: outcome.upstreamHeaders };
+          },
+        });
       }
 
       if (pathname === "/auth/spotify/logout" && req.method === "POST") {
@@ -509,6 +614,7 @@ export function createRouter(
             lastMaintenance = undefined;
           }
         }
+        const edgeColo = (req as Request & { cf?: { colo?: string } }).cf?.colo;
         const body: Record<string, unknown> = {
           ok: true,
           id: MODULE_ID,
@@ -517,7 +623,8 @@ export function createRouter(
           spotifyAuthMode: authStatus.mode,
           spotifyOAuthConnected: authStatus.oauthConnected,
           spotifyAuthUrl: `${origin}/auth/spotify`,
-          spotifyRateLimit: spotify.getRateLimitState(),
+          spotifyRateLimit: await spotify.hydrateRateLimitState(env),
+          selfHealingProxy: true,
           defaultStreamProvider: "jukebox_spectrima",
           activeBackends: servers.map((s) => ({ name: s.name, kind: s.kind })),
           backendHealth: health.getSnapshot(servers),
@@ -531,6 +638,7 @@ export function createRouter(
           jukeboxKeyConfigured: Boolean(env.JUKEBOX_API_KEY?.trim()),
           jukeboxSessionConfigured: Boolean(env.JUKEBOX_SESSION?.trim()),
         };
+        if (typeof edgeColo === "string" && edgeColo) body.edgeColo = edgeColo;
         if (lastMaintenance !== undefined) body.lastMaintenance = lastMaintenance;
         const tls = getTlsStatus?.();
         if (tls) body.tls = tls;
@@ -560,6 +668,7 @@ export function createRouter(
         }
 
         if (tracks.length === 0 && reqConfig.source !== "spotify") {
+          const rawTitle = url.searchParams.get("title")?.trim() || undefined;
           const searchServers =
             reqConfig.source === "monochrome" &&
             !servers.some((s) => s.url === DEFAULT_MONOCHROME_SERVER.url)
@@ -570,6 +679,7 @@ export function createRouter(
             searchServers,
             15,
             reqConfig.monoSession,
+            { fallbackTitle: rawTitle },
           );
           tracks = mcTracks.map((t) => sanitizeTrackArtwork(t, allowedDomains));
         }
@@ -708,11 +818,22 @@ export function createRouter(
           playableUrl = outcome.streamUrl;
         } else {
           const secret = resolveProxySecret(env.PROXY_SECRET);
+          const reopenMeta: ProxyReopenMeta = {
+            id: trackId,
+            q: reqConfig.quality,
+            ...(reqConfig.atmos ? { a: true } : {}),
+            p: reqConfig.streamProvider,
+            ...(reqConfig.monochromeServer ? { ms: reqConfig.monochromeServer } : {}),
+            ...(outcome.serverUrl ? { srv: outcome.serverUrl } : {}),
+            ...(outcome.rid ? { rid: outcome.rid } : {}),
+            ...(reqConfig.market && /^[A-Z]{2}$/.test(reqConfig.market) ? { m: reqConfig.market } : {}),
+          };
           const token = await createProxyToken(
             {
               u: outcome.streamUrl,
               h: outcome.upstreamHeaders,
               exp: Math.floor(Date.now() / 1000) + 21600,
+              r: reopenMeta,
             },
             secret,
           );

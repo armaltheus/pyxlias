@@ -32,6 +32,8 @@ export interface BackendHealthSnapshotItem {
   cooldownRemainingS: number;
   lastStatusCode?: number;
   lastError?: string;
+  successCount?: number;
+  failureCount?: number;
 }
 
 export class BackendHealthRegistry {
@@ -43,6 +45,7 @@ export class BackendHealthRegistry {
 
   recordSuccess(server: MonochromeServer, latencyMs: number, statusCode = 200): void {
     const now = Date.now();
+    const prev = this.entries.get(server.url);
     this.entries.set(server.url, {
       url: server.url,
       name: server.name,
@@ -51,6 +54,8 @@ export class BackendHealthRegistry {
       cooldownUntilMs: 0,
       lastLatencyMs: Math.max(0, Math.round(latencyMs)),
       lastStatusCode: statusCode,
+      successCount: (prev?.successCount ?? 0) + 1,
+      failureCount: prev?.failureCount ?? 0,
       updatedAtMs: now,
     });
     this.dirty = true;
@@ -69,6 +74,8 @@ export class BackendHealthRegistry {
       lastLatencyMs: prev?.lastLatencyMs,
       lastStatusCode: 429,
       lastError: "rate_limited",
+      successCount: prev?.successCount ?? 0,
+      failureCount: (prev?.failureCount ?? 0) + 1,
       updatedAtMs: now,
     });
     this.dirty = true;
@@ -86,6 +93,8 @@ export class BackendHealthRegistry {
       lastLatencyMs: prev?.lastLatencyMs,
       lastStatusCode: 403,
       lastError: reason,
+      successCount: prev?.successCount ?? 0,
+      failureCount: (prev?.failureCount ?? 0) + 1,
       updatedAtMs: now,
     });
     this.dirty = true;
@@ -105,6 +114,8 @@ export class BackendHealthRegistry {
       lastLatencyMs: prev?.lastLatencyMs,
       lastStatusCode: statusCode,
       lastError: reason.slice(0, 120),
+      successCount: prev?.successCount ?? 0,
+      failureCount: (prev?.failureCount ?? 0) + 1,
       updatedAtMs: now,
     });
     this.dirty = true;
@@ -250,40 +261,44 @@ export class BackendHealthRegistry {
       if (entry.lastLatencyMs !== undefined) item.latencyMs = entry.lastLatencyMs;
       if (entry.lastStatusCode !== undefined) item.lastStatusCode = entry.lastStatusCode;
       if (entry.lastError) item.lastError = entry.lastError;
+      if (entry.successCount !== undefined) item.successCount = entry.successCount;
+      if (entry.failureCount !== undefined) item.failureCount = entry.failureCount;
       return item;
     });
   }
 }
 
-export async function fetchLiveHifiPool(
+export async function fetchLiveHifiPoolStatus(
   uptimeUrl: string,
   fetchFn: FetchLike = (input, init) => globalThis.fetch(input, init),
-): Promise<MonochromeServer[]> {
+): Promise<{ ok: boolean; servers: MonochromeServer[] }> {
   let cleanUptimeUrl: string;
   try {
     const parsed = new URL(uptimeUrl);
-    if (parsed.protocol !== "https:" || !isAllowedUpstreamUrl(parsed.toString())) return [];
+    if (parsed.protocol !== "https:" || !isAllowedUpstreamUrl(parsed.toString())) {
+      return { ok: false, servers: [] };
+    }
     cleanUptimeUrl = parsed.toString();
   } catch {
-    return [];
+    return { ok: false, servers: [] };
   }
 
   let res: Response;
   try {
     res = await fetchFn(cleanUptimeUrl, {
-      headers: { Accept: "application/json", "User-Agent": "Pxylias/1.6" },
+      headers: { Accept: "application/json", "User-Agent": "Pxylias/1.7" },
       signal: AbortSignal.timeout(5000),
     });
   } catch {
-    return [];
+    return { ok: false, servers: [] };
   }
-  if (!res.ok) return [];
+  if (!res.ok) return { ok: false, servers: [] };
 
   const body = (await res.json().catch(() => null)) as {
     api?: unknown;
     streaming?: unknown;
   } | null;
-  if (!body || typeof body !== "object") return [];
+  if (!body || typeof body !== "object") return { ok: false, servers: [] };
 
   const rawUrls: string[] = [];
   for (const list of [body.api, body.streaming]) {
@@ -316,7 +331,15 @@ export async function fetchLiveHifiPool(
       // Skip malformed URLs from external directory.
     }
   }
-  return peers;
+  return { ok: true, servers: peers };
+}
+
+export async function fetchLiveHifiPool(
+  uptimeUrl: string,
+  fetchFn: FetchLike = (input, init) => globalThis.fetch(input, init),
+): Promise<MonochromeServer[]> {
+  const result = await fetchLiveHifiPoolStatus(uptimeUrl, fetchFn);
+  return result.servers;
 }
 
 export async function loadCachedHifiPool(env: Env): Promise<MonochromeServer[]> {
