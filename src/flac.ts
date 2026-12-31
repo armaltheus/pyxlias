@@ -171,13 +171,14 @@ export async function probeAudioStream(
   url: string,
   headers: Record<string, string>,
   fetchFn: FetchLike = (input, init) => globalThis.fetch(input, init),
+  timeoutMs = PROBE_TIMEOUT_MS,
 ): Promise<StreamProbeResult> {
   let res: Response;
   try {
     res = await fetchFn(url, {
       method: "GET",
       headers: { ...headers, Range: HEAD_RANGE },
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     return { ok: false, status: 0 };

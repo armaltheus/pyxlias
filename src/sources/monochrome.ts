@@ -11,6 +11,7 @@ import type {
   TrackMatchQuery,
   TurnstileDetection,
 } from "../types";
+import { BackendHealthRegistry } from "./backend-health";
 import { isJukeboxHost } from "./jukebox-auth";
 import {
   MONOCHROME_VERIFY_URL,
@@ -18,7 +19,7 @@ import {
   isMonochromeHost,
 } from "./turnstile";
 
-const USER_AGENT = "Pxylias/1.5";
+const USER_AGENT = "Pxylias/1.6";
 const BASE_HEADERS = { Accept: "application/json", "User-Agent": USER_AGENT };
 const STREAM_HEADERS = { "User-Agent": USER_AGENT };
 const RELAY_HEADERS = { ...BASE_HEADERS, "X-Relay-Client": "relay/2" };
@@ -350,6 +351,7 @@ export function parseMonochromeTrackId(id: string): { kind?: MonochromeKind; raw
 export class MonochromeClient {
   private readonly fetchFn: FetchLike;
   private readonly waitUntil?: (promise: Promise<unknown>) => void;
+  private readonly health?: BackendHealthRegistry;
   private readonly sessionResolver?: (
     server: MonochromeServer,
     opts?: { forceRenew?: boolean },
@@ -359,6 +361,7 @@ export class MonochromeClient {
     deps: {
       fetchFn?: FetchLike;
       waitUntil?: (promise: Promise<unknown>) => void;
+      health?: BackendHealthRegistry;
       sessionResolver?: (
         server: MonochromeServer,
         opts?: { forceRenew?: boolean },
@@ -368,6 +371,7 @@ export class MonochromeClient {
     const fn: FetchLike = deps.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.fetchFn = (input, init) => fn(input, init);
     this.waitUntil = deps.waitUntil;
+    this.health = deps.health;
     this.sessionResolver = deps.sessionResolver;
   }
 
@@ -390,13 +394,18 @@ export class MonochromeClient {
     path: string,
     fallbackMonoSession?: string,
     headers: Record<string, string> = BASE_HEADERS,
+    timeoutMs = 10_000,
   ): Promise<{ status: number; data: T | null; retryAfterS?: number; turnstile?: TurnstileDetection }> {
     const initialSession = await this.resolveSession(server, fallbackMonoSession, false);
-    const res = await this.getJson<T>(appendSession(`${server.url}${path}`, initialSession), headers);
+    const res = await this.getJson<T>(
+      appendSession(`${server.url}${path}`, initialSession),
+      headers,
+      timeoutMs,
+    );
     if (res.status === 401 && isJukeboxHost(server.url) && this.sessionResolver) {
       const renewed = await this.resolveSession(server, fallbackMonoSession, true);
       if (renewed) {
-        return this.getJson<T>(appendSession(`${server.url}${path}`, renewed), headers);
+        return this.getJson<T>(appendSession(`${server.url}${path}`, renewed), headers, timeoutMs);
       }
     }
     return res;
@@ -405,6 +414,7 @@ export class MonochromeClient {
   private async getJson<T>(
     url: string,
     headers: Record<string, string> = BASE_HEADERS,
+    timeoutMs = 10_000,
   ): Promise<{ status: number; data: T | null; retryAfterS?: number; turnstile?: TurnstileDetection }> {
     let res: Response;
     const label = (() => {
@@ -418,7 +428,7 @@ export class MonochromeClient {
     try {
       res = await this.fetchFn(url, {
         headers,
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
       console.error("[monochrome] fetch failed:", label, err instanceof Error ? `${err.name}: ${err.message}` : String(err));
@@ -451,6 +461,41 @@ export class MonochromeClient {
     return { status: res.status, data };
   }
 
+  private recordSearchHealth(
+    server: MonochromeServer,
+    res: { status: number; retryAfterS?: number; turnstile?: TurnstileDetection },
+    elapsedMs: number,
+  ): void {
+    if (!this.health) return;
+    if (res.turnstile?.detected) {
+      this.health.recordTurnstile(server, res.turnstile.reason ?? "turnstile_required");
+    } else if (res.status === 429) {
+      this.health.recordRateLimit(server, res.retryAfterS ?? 30);
+    } else if (res.status === 0 || res.status >= 500) {
+      this.health.recordFailure(server, res.status, `HTTP ${res.status || "offline"}`);
+    } else if (res.status >= 200 && res.status < 300) {
+      this.health.recordSuccess(server, elapsedMs, res.status);
+    }
+  }
+
+  private recordStreamOutcome(
+    server: MonochromeServer,
+    result: StreamOpenResult,
+    elapsedMs: number,
+  ): void {
+    if (!this.health) return;
+    if (result.status === "ok") {
+      this.health.recordSuccess(server, elapsedMs, 200);
+    } else if (result.status === "rate_limited") {
+      this.health.recordRateLimit(server, result.retryAfterS);
+    } else if (result.status === "turnstile_required") {
+      this.health.recordTurnstile(server, result.reason);
+    } else if (result.status === "failed") {
+      this.health.recordFailure(server, 502, result.reason);
+    }
+    // Intentionally leave 404 / not_found unpenalized since missing tracks are catalog gaps.
+  }
+
   async searchTracks(
     query: string,
     servers: MonochromeServer[],
@@ -460,9 +505,13 @@ export class MonochromeClient {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const capped = Math.min(25, Math.max(1, limit));
+    const ranked = this.health
+      ? this.health.rankServers(servers, { skipTurnstile: servers.length > 1 })
+      : servers;
+    const timeoutMs = ranked.length > 1 ? 4500 : 8000;
 
-    for (const server of servers) {
-      const tracks = await this.searchOnServer(server, trimmed, capped, session);
+    for (const server of ranked) {
+      const tracks = await this.searchOnServer(server, trimmed, capped, session, timeoutMs);
       if (tracks.length > 0) return tracks;
     }
     return [];
@@ -473,13 +522,18 @@ export class MonochromeClient {
     query: string,
     limit: number,
     session?: string,
+    timeoutMs = 10_000,
   ): Promise<MochyTrack[]> {
+    const started = Date.now();
     if (server.kind === "conductor") {
       const res = await this.getServerJson<{ tracks?: RawConductorTrack[] }>(
         server,
         `/catalog/search/tracks?q=${encodeURIComponent(query)}&limit=${limit}`,
         session,
+        BASE_HEADERS,
+        timeoutMs,
       );
+      this.recordSearchHealth(server, res, Date.now() - started);
       if (!res.data?.tracks) return [];
       return res.data.tracks
         .map((t) => normalizeConductorTrack(t, "conductor"))
@@ -492,7 +546,10 @@ export class MonochromeClient {
         server,
         `/search/tracks?q=${encodeURIComponent(query)}&limit=${limit}`,
         session,
+        BASE_HEADERS,
+        timeoutMs,
       );
+      this.recordSearchHealth(server, res, Date.now() - started);
       if (!res.data?.tracks) return [];
       return res.data.tracks
         .map((t) => normalizeConductorTrack(t, "streamer"))
@@ -502,7 +559,8 @@ export class MonochromeClient {
 
     if (server.kind === "relay") {
       const url = `${server.url}/search?q=${encodeURIComponent(query)}&n=${limit}`;
-      const res = await this.getJson<{ data?: RawRelayTrack[] }>(url, RELAY_HEADERS);
+      const res = await this.getJson<{ data?: RawRelayTrack[] }>(url, RELAY_HEADERS, timeoutMs);
+      this.recordSearchHealth(server, res, Date.now() - started);
       if (!res.data?.data) return [];
       return res.data.data
         .map(normalizeRelayTrack)
@@ -512,7 +570,8 @@ export class MonochromeClient {
 
     // hifi (Tidal-compatible public instances)
     const url = `${server.url}/search/?s=${encodeURIComponent(query)}`;
-    const res = await this.getJson<unknown>(url);
+    const res = await this.getJson<unknown>(url, BASE_HEADERS, timeoutMs);
+    this.recordSearchHealth(server, res, Date.now() - started);
     if (!res.data) return [];
     return extractHifiItems(res.data)
       .map(normalizeHifiTrack)
@@ -682,11 +741,25 @@ export class MonochromeClient {
     session?: string,
     atmos = false,
   ): Promise<StreamOpenResult> {
+    const ordered = orderServers(servers, preferredKind);
+    const ranked = this.health
+      ? this.health.rankServers(ordered, { skipTurnstile: ordered.length > 1 })
+      : ordered;
+    const deadlineMs = Date.now() + MATCH_DEADLINE_MS;
     let bestOk: Extract<StreamOpenResult, { status: "ok" }> | null = null;
     let bestFailure: StreamOpenResult = { status: "not_found" };
 
-    for (const server of orderServers(servers, preferredKind)) {
-      const result = await this.openOnServer(server, rawTrackId, quality, session, atmos);
+    for (const server of ranked) {
+      const remainingMs = Math.max(2000, deadlineMs - Date.now());
+      const playTimeoutMs = ranked.length > 1 ? Math.max(2500, Math.min(4500, remainingMs)) : 10_000;
+      const probeTimeoutMs = ranked.length > 1 ? Math.max(2000, Math.min(3500, remainingMs)) : 8000;
+      const opStartedAt = Date.now();
+      const result = await this.openOnServer(server, rawTrackId, quality, session, atmos, {
+        playTimeoutMs,
+        probeTimeoutMs,
+      });
+      this.recordStreamOutcome(server, result, Date.now() - opStartedAt);
+
       if (result.status === "ok") {
         if (!atmos) return result;
         if (!bestOk || streamQualityScore(result, true) > streamQualityScore(bestOk, true)) {
@@ -740,16 +813,23 @@ export class MonochromeClient {
     const preferParallel = preferHiRes || atmos;
     const targetTier = atmos ? 5 : preferHiRes ? 4 : 3;
     const startedAt = Date.now();
+    const deadlineMs = startedAt + MATCH_DEADLINE_MS;
+    const rankedServers = this.health
+      ? this.health.rankServers(servers, { skipTurnstile: servers.length > 1 })
+      : servers;
     let bestOk: Extract<StreamOpenResult, { status: "ok" }> | null = null;
     let bestFailure: StreamOpenResult = { status: "not_found" };
 
-    for (const server of servers) {
+    for (const server of rankedServers) {
       if (Date.now() - startedAt >= MATCH_DEADLINE_MS) break;
+      const remainingSearchMs = Math.max(2000, deadlineMs - Date.now());
+      const searchTimeoutMs =
+        rankedServers.length > 1 ? Math.max(2500, Math.min(4500, remainingSearchMs)) : 8000;
       let stoppedForServer = false;
       let serverOk = false;
       for (const query of queries) {
         if (Date.now() - startedAt >= MATCH_DEADLINE_MS) break;
-        const tracks = await this.searchOnServer(server, query, 10, session);
+        const tracks = await this.searchOnServer(server, query, 10, session, searchTimeoutMs);
         if (tracks.length === 0) continue;
 
         const ranked = rankTracks(target, tracks, (t) => ({
@@ -769,12 +849,21 @@ export class MonochromeClient {
           })
           .slice(0, 2);
 
+        const remainingMs = Math.max(2000, deadlineMs - Date.now());
+        const timeouts = {
+          playTimeoutMs: rankedServers.length > 1 ? Math.max(2500, Math.min(4500, remainingMs)) : 10_000,
+          probeTimeoutMs: rankedServers.length > 1 ? Math.max(2000, Math.min(3500, remainingMs)) : 8000,
+        };
+
         if (preferParallel && candidates.length > 1) {
           // Open both top candidates in parallel to stay within Mochy Desktop's 10s stream timeout.
           const outcomes = await Promise.all(
-            candidates.map(({ item }) => {
+            candidates.map(async ({ item }) => {
               const { rawId } = parseMonochromeTrackId(item.id);
-              return this.openOnServer(server, rawId, quality, session, atmos);
+              const t0 = Date.now();
+              const res = await this.openOnServer(server, rawId, quality, session, atmos, timeouts);
+              this.recordStreamOutcome(server, res, Date.now() - t0);
+              return res;
             }),
           );
           for (const result of outcomes) {
@@ -805,7 +894,9 @@ export class MonochromeClient {
           for (const { item } of candidates) {
             if (Date.now() - startedAt >= MATCH_DEADLINE_MS && bestOk) return bestOk;
             const { rawId } = parseMonochromeTrackId(item.id);
-            const result = await this.openOnServer(server, rawId, quality, session, atmos);
+            const t0 = Date.now();
+            const result = await this.openOnServer(server, rawId, quality, session, atmos, timeouts);
+            this.recordStreamOutcome(server, result, Date.now() - t0);
             if (result.status === "ok") {
               serverOk = true;
               if (!preferParallel) return result;
@@ -856,17 +947,18 @@ export class MonochromeClient {
     quality: QualityTier,
     session?: string,
     atmos = false,
+    timeouts: { playTimeoutMs?: number; probeTimeoutMs?: number } = {},
   ): Promise<StreamOpenResult> {
     if (server.kind === "conductor") {
-      return this.openConductor(server, rawTrackId, quality, session, atmos);
+      return this.openConductor(server, rawTrackId, quality, session, atmos, timeouts);
     }
     if (server.kind === "streamer") {
-      return this.openStreamer(server, rawTrackId, quality, session);
+      return this.openStreamer(server, rawTrackId, quality, session, timeouts.probeTimeoutMs);
     }
     if (server.kind === "relay") {
-      return this.openRelay(server, rawTrackId);
+      return this.openRelay(server, rawTrackId, timeouts.playTimeoutMs);
     }
-    return this.openHifi(server, rawTrackId, quality);
+    return this.openHifi(server, rawTrackId, quality, timeouts);
   }
 
   private reportPlay(server: MonochromeServer, rid: string, ok: boolean, ms: number, lossless: boolean): void {
@@ -890,7 +982,10 @@ export class MonochromeClient {
     quality: QualityTier,
     session?: string,
     atmos = false,
+    timeouts: { playTimeoutMs?: number; probeTimeoutMs?: number } = {},
   ): Promise<StreamOpenResult> {
+    const playTimeoutMs = timeouts.playTimeoutMs ?? 10_000;
+    const probeTimeoutMs = timeouts.probeTimeoutMs ?? 8000;
     const q = conductorQuality(quality);
     let atmosActive = Boolean(atmos && q === "lossless");
     let activeSession = await this.resolveSession(server, session, false);
@@ -905,7 +1000,7 @@ export class MonochromeClient {
         `${server.url}/v2/play/${encodeURIComponent(rawTrackId)}?${qsParts.join("&")}`,
         activeSession,
       );
-      const res = await this.getJson<ConductorPlayResponse>(playUrl);
+      const res = await this.getJson<ConductorPlayResponse>(playUrl, BASE_HEADERS, playTimeoutMs);
 
       if (res.status === 401) {
         if (!retriedAuth && isJukeboxHost(server.url) && this.sessionResolver) {
@@ -964,7 +1059,7 @@ export class MonochromeClient {
       const requireFlac = q === "lossless" && !gotDolbyAtmos;
 
       const started = Date.now();
-      const probe = await probeAudioStream(audioUrl, STREAM_HEADERS, this.fetchFn);
+      const probe = await probeAudioStream(audioUrl, STREAM_HEADERS, this.fetchFn, probeTimeoutMs);
       const elapsedMs = Math.max(0, Date.now() - started);
 
       if (probe.status === 429) {
@@ -1011,7 +1106,12 @@ export class MonochromeClient {
     }
 
     if (q === "lossless") {
-      const highFallback = await this.tryConductorHighFallback(server, rawTrackId, activeSession);
+      const highFallback = await this.tryConductorHighFallback(
+        server,
+        rawTrackId,
+        activeSession,
+        timeouts,
+      );
       if (highFallback) return highFallback;
     }
 
@@ -1022,12 +1122,17 @@ export class MonochromeClient {
     server: MonochromeServer,
     rawTrackId: string,
     session?: string,
+    timeouts: { playTimeoutMs?: number; probeTimeoutMs?: number } = {},
   ): Promise<StreamOpenResult | null> {
     const playUrl = appendSession(
       `${server.url}/v2/play/${encodeURIComponent(rawTrackId)}?q=high`,
       session,
     );
-    const res = await this.getJson<ConductorPlayResponse>(playUrl);
+    const res = await this.getJson<ConductorPlayResponse>(
+      playUrl,
+      BASE_HEADERS,
+      timeouts.playTimeoutMs ?? 10_000,
+    );
     if (res.turnstile?.detected) {
       return {
         status: "turnstile_required",
@@ -1112,9 +1217,10 @@ export class MonochromeClient {
     rawTrackId: string,
     quality: QualityTier,
     session?: string,
+    probeTimeoutMs = 8000,
   ): Promise<StreamOpenResult> {
     const streamUrl = withSession(`${server.url}/track/${encodeURIComponent(rawTrackId)}`, server.url, session);
-    const probe = await probeAudioStream(streamUrl, STREAM_HEADERS, this.fetchFn);
+    const probe = await probeAudioStream(streamUrl, STREAM_HEADERS, this.fetchFn, probeTimeoutMs);
     if (probe.status === 401 && isMonochromeHost(server.url)) {
       return {
         status: "turnstile_required",
@@ -1139,13 +1245,17 @@ export class MonochromeClient {
     };
   }
 
-  private async openRelay(server: MonochromeServer, rawTrackId: string): Promise<StreamOpenResult> {
+  private async openRelay(
+    server: MonochromeServer,
+    rawTrackId: string,
+    timeoutMs = 10_000,
+  ): Promise<StreamOpenResult> {
     const url = `${server.url}/s/${encodeURIComponent(rawTrackId)}?q=flac`;
     let res: Response;
     try {
       res = await this.fetchFn(url, {
         headers: { ...RELAY_HEADERS, Range: "bytes=0-41" },
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch {
       return { status: "failed", reason: `${server.name} did not answer` };
@@ -1200,6 +1310,7 @@ export class MonochromeClient {
     server: MonochromeServer,
     rawTrackId: string,
     quality: QualityTier,
+    timeouts: { playTimeoutMs?: number; probeTimeoutMs?: number } = {},
   ): Promise<StreamOpenResult> {
     const qualities: QualityTier[] =
       quality === "HI_RES_LOSSLESS"
@@ -1213,6 +1324,8 @@ export class MonochromeClient {
     for (const q of qualities) {
       const res = await this.getJson<Record<string, unknown>>(
         `${server.url}/track/?id=${encodeURIComponent(rawTrackId)}&quality=${encodeURIComponent(q)}`,
+        BASE_HEADERS,
+        timeouts.playTimeoutMs ?? 10_000,
       );
       if (res.status === 429) return { status: "rate_limited", retryAfterS: res.retryAfterS ?? 5 };
       if (res.status === 404) return { status: "not_found" };
@@ -1221,7 +1334,12 @@ export class MonochromeClient {
       const streamUrl = decodeHifiManifestUrl(res.data);
       if (!streamUrl) continue;
 
-      const probe = await probeAudioStream(streamUrl, STREAM_HEADERS, this.fetchFn);
+      const probe = await probeAudioStream(
+        streamUrl,
+        STREAM_HEADERS,
+        this.fetchFn,
+        timeouts.probeTimeoutMs ?? 8000,
+      );
       if (probe.status === 429) return { status: "rate_limited", retryAfterS: probe.retryAfterS ?? 5 };
       if (!probe.ok) continue;
 

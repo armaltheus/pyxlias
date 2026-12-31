@@ -14,7 +14,7 @@ import type {
 export const MODULE_ID = "pxylias";
 export const MODULE_NAME = "Pxylias";
 export const MODULE_DESCRIPTION = "Spotify catalog with Hi-Res FLAC and Dolby Atmos via Spectrima and Jukebox.";
-export const MODULE_VERSION = "1.5.0";
+export const MODULE_VERSION = "1.6.0";
 
 export const DEFAULT_ALLOWED_DOMAINS = [
   "i.scdn.co",
@@ -52,6 +52,7 @@ const VALID_QUALITIES = new Set<QualityTier>(["LOSSLESS", "HI_RES_LOSSLESS", "HI
 const VALID_SOURCES = new Set<SourceMode>(["auto", "spotify", "conductor", "monochrome"]);
 const VALID_STREAM_PROVIDERS = new Set<StreamProviderMode>([
   "jukebox_spectrima",
+  "rotate_all",
   "spectrima",
   "jukebox",
   "monochrome",
@@ -127,7 +128,9 @@ export function parseMonochromeServers(
   opts?: {
     streamProvider?: StreamProviderMode;
     jukeboxConfigured?: boolean;
+    monochromeSessionConfigured?: boolean;
     includeDefaultBackends?: boolean;
+    extraBackends?: MonochromeServer[];
   },
 ): MonochromeServer[] {
   const overrideServers: MonochromeServer[] = [];
@@ -146,6 +149,7 @@ export function parseMonochromeServers(
     }
   }
 
+  const extraBackends = opts?.extraBackends ?? [];
   const candidates: MonochromeServer[] = [];
   if (opts?.includeDefaultBackends) {
     const provider = opts.streamProvider ?? "jukebox_spectrima";
@@ -156,13 +160,23 @@ export function parseMonochromeServers(
       candidates.push(...overrideServers, JUKEBOX_SERVER);
     } else if (provider === "monochrome") {
       candidates.push(...overrideServers, ...envParsedServers, DEFAULT_MONOCHROME_SERVER);
+    } else if (provider === "rotate_all") {
+      candidates.push(
+        ...overrideServers,
+        ...envParsedServers,
+        ...(opts.jukeboxConfigured ? [JUKEBOX_SERVER] : []),
+        SPECTRIMA_SERVER,
+        ...extraBackends,
+        ...(opts.monochromeSessionConfigured ? [DEFAULT_MONOCHROME_SERVER] : []),
+      );
     } else {
-      // Default to Jukebox (when configured) and Spectrima, excluding Monochrome hosts.
+      // Default to Jukebox (when configured), Spectrima, and live HiFi peers, excluding Monochrome hosts.
       candidates.push(
         ...overrideServers,
         ...envCustomNonMonochrome,
         ...(opts.jukeboxConfigured ? [JUKEBOX_SERVER] : []),
         SPECTRIMA_SERVER,
+        ...extraBackends,
       );
     }
   } else {
@@ -441,6 +455,11 @@ export function buildManifest(env: Env, origin?: string): Record<string, unknown
             value: "jukebox_spectrima",
             label: "Jukebox + Spectrima (Default)",
             description: "Force Jukebox (when keyed) and Spectrima for Hi-Res FLAC and Dolby Atmos, no Monochrome",
+          },
+          {
+            value: "rotate_all",
+            label: "Rotate all healthy backends",
+            description: "Round-robin healthy peers across Jukebox, Spectrima, HiFi pool, and Monochrome when keyed",
           },
           {
             value: "spectrima",

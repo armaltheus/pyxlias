@@ -9,6 +9,8 @@ export interface Env {
   SPOTIFY_CLIENT_SECRET?: string;
   SPOTIFY_REFRESH_TOKEN?: string;
   MONOCHROME_SERVERS?: string;
+  BACKEND_SERVERS?: string;
+  HIFI_UPTIME_URL?: string;
   MONOCHROME_SESSION?: string;
   JUKEBOX_API_KEY?: string;
   JUKEBOX_SESSION?: string;
@@ -54,7 +56,7 @@ export type FetchLike = (input: string | URL | Request, init?: RequestInit) => P
 
 export type QualityTier = "LOSSLESS" | "HI_RES_LOSSLESS" | "HIGH" | "LOW";
 export type SourceMode = "auto" | "spotify" | "conductor" | "monochrome";
-export type StreamProviderMode = "jukebox_spectrima" | "spectrima" | "jukebox" | "monochrome";
+export type StreamProviderMode = "jukebox_spectrima" | "rotate_all" | "spectrima" | "jukebox" | "monochrome";
 export type StreamMode = "proxy" | "direct";
 export type LyricsSourceMode = "auto" | "lastwave" | "megalobiz" | "lyricsovh";
 export type MonochromeKind = "conductor" | "streamer" | "relay" | "hifi";
@@ -211,6 +213,33 @@ export interface TrackMatchCandidate {
   album?: string;
   durationMs?: number;
   isrc?: string;
+}
+
+export type BackendHealthState = "healthy" | "degraded" | "cooldown" | "turnstile";
+
+export interface BackendHealthEntry {
+  url: string;
+  name: string;
+  state: BackendHealthState;
+  consecutiveFailures: number;
+  cooldownUntilMs: number;
+  lastLatencyMs?: number;
+  lastStatusCode?: number;
+  lastError?: string;
+  updatedAtMs: number;
+}
+
+export interface ScheduledMaintenanceReport {
+  ranAt: string;
+  spotify: { refreshed: boolean; mode: SpotifyAuthMode; expiresAt?: string };
+  jukebox: { configured: boolean; renewed: boolean };
+  hifiPool: { fetched: boolean; count: number };
+  backends: Array<{
+    name: string;
+    state: BackendHealthState;
+    latencyMs?: number;
+    statusCode?: number;
+  }>;
 }
 
 export interface TlsHealthInfo {

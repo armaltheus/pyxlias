@@ -25,14 +25,16 @@ describe("router end-to-end", () => {
       "Spotify catalog with Hi-Res FLAC and Dolby Atmos via Spectrima and Jukebox.",
     );
     expect(manifest.author).toBe("krokei (arma), Antigravity");
-    expect(manifest.version).toBe("1.5.0");
+    expect(manifest.version).toBe("1.6.0");
     expect(manifest.url).toBe("https://mod.example");
     expect(manifest.banner).toBe("banner.jpg");
     expect(manifest.flairs).toEqual(["lossless", "hi-res", "dolby-atmos", "lyrics"]);
-    const settings = manifest.settings as Array<{ key: string; default?: string }>;
+    const settings = manifest.settings as Array<{ key: string; default?: string; options?: Array<{ value: string } | string> }>;
     expect(settings.find((s) => s.key === "quality")?.default).toBe("HI_RES_LOSSLESS");
     expect(settings.find((s) => s.key === "atmos")?.default).toBe("off");
-    expect(settings.find((s) => s.key === "streamProvider")?.default).toBe("jukebox_spectrima");
+    const spSetting = settings.find((s) => s.key === "streamProvider");
+    expect(spSetting?.default).toBe("jukebox_spectrima");
+    expect(spSetting?.options?.map((o) => (typeof o === "string" ? o : o.value))).toContain("rotate_all");
     expect(settings.find((s) => s.key === "jukeboxSession")).toBeDefined();
     expect(settings.find((s) => s.key === "market")?.default).toBe("AUTO");
     expect(settings.find((s) => s.key === "lyricsSource")?.default).toBe("auto");
@@ -97,8 +99,11 @@ describe("router end-to-end", () => {
     const healthJson = JSON.parse(healthText) as Record<string, unknown>;
     expect(healthJson.ok).toBe(true);
     expect(healthJson.id).toBe("pxylias");
-    expect(healthJson.version).toBe("1.5.0");
+    expect(healthJson.version).toBe("1.6.0");
     expect(healthJson.defaultStreamProvider).toBe("jukebox_spectrima");
+    expect(Array.isArray(healthJson.backendHealth)).toBe(true);
+    expect(healthJson.spotifyRateLimit).toEqual({ searchCoolingS: 0, apiCoolingS: 0 });
+    expect(healthJson.hifiPoolCount).toBe(0);
     expect(healthJson.monochromeOptInOnly).toBe(true);
     expect(healthJson.monochromeStatusUrl).toBe("https://mod.example/status/monochrome");
     const activeBackends = healthJson.activeBackends as Array<{ name: string }>;

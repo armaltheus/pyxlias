@@ -132,7 +132,10 @@ export class SpotifyClient {
   private readonly fallbackStoreKind: "local" | "memory";
   private cachedAppToken: CachedToken | null = null;
   private cachedOAuth: SpotifyOAuthTokenRecord | null = null;
+  private cachedOAuthLoadedAtMs = 0;
   private oauthForbiddenUntilMs = 0;
+  private searchRateLimitedUntilMs = 0;
+  private apiRateLimitedUntilMs = 0;
   private inflightApp: Promise<string | null> | null = null;
   private inflightOAuth: Promise<SpotifyOAuthTokenRecord | null> | null = null;
   private readonly trackCache = new Map<string, SpotifyTrackInfo>();
@@ -176,6 +179,7 @@ export class SpotifyClient {
     const { store } = this.resolveStore(env);
     await store.save(record);
     this.cachedOAuth = { ...record };
+    this.cachedOAuthLoadedAtMs = Date.now();
     this.oauthForbiddenUntilMs = 0;
   }
 
@@ -183,18 +187,78 @@ export class SpotifyClient {
     const { store } = this.resolveStore(env);
     await store.clear();
     this.cachedOAuth = null;
+    this.cachedOAuthLoadedAtMs = 0;
     this.oauthForbiddenUntilMs = 0;
   }
 
-  private async loadOAuthRecord(env: Env): Promise<SpotifyOAuthTokenRecord | null> {
-    if (this.cachedOAuth) return this.cachedOAuth;
+  private async loadOAuthRecord(env: Env, bypassMemory = false): Promise<SpotifyOAuthTokenRecord | null> {
+    const staleKv = Boolean(env.AUTH_KV) && Date.now() - this.cachedOAuthLoadedAtMs > 120_000;
+    if (this.cachedOAuth && !bypassMemory && !staleKv) {
+      return this.cachedOAuth;
+    }
     const { store } = this.resolveStore(env);
     const loaded = await store.load();
+    this.cachedOAuthLoadedAtMs = Date.now();
     if (loaded) {
       this.cachedOAuth = loaded;
       return loaded;
     }
+    this.cachedOAuth = null;
     return null;
+  }
+
+  getRateLimitState(): { searchCoolingS: number; apiCoolingS: number } {
+    const now = Date.now();
+    return {
+      searchCoolingS: Math.max(0, Math.ceil((this.searchRateLimitedUntilMs - now) / 1000)),
+      apiCoolingS: Math.max(0, Math.ceil((this.apiRateLimitedUntilMs - now) / 1000)),
+    };
+  }
+
+  async proactiveRefreshOAuth(
+    env: Env,
+    renewWindowMs = 25 * 60_000,
+  ): Promise<{ refreshed: boolean; mode: SpotifyAuthStatus["mode"]; expiresAt?: string }> {
+    if (!this.isConfigured(env)) {
+      return { refreshed: false, mode: "none" };
+    }
+    const stored = await this.loadOAuthRecord(env, true);
+    const refreshToken = stored?.refreshToken || env.SPOTIFY_REFRESH_TOKEN?.trim();
+    if (!refreshToken) {
+      return { refreshed: false, mode: "client_credentials" };
+    }
+    if (stored && Date.now() < stored.expiresAtMs - renewWindowMs) {
+      return {
+        refreshed: false,
+        mode: "oauth",
+        expiresAt: new Date(stored.expiresAtMs).toISOString(),
+      };
+    }
+    const clientId = env.SPOTIFY_CLIENT_ID?.trim();
+    const clientSecret = env.SPOTIFY_CLIENT_SECRET?.trim();
+    if (!clientId || !clientSecret) {
+      return { refreshed: false, mode: "none" };
+    }
+    const refreshed = await refreshOAuthToken({
+      refreshToken,
+      clientId,
+      clientSecret,
+      previous: stored,
+      fetchFn: this.fetchFn,
+    });
+    if (!refreshed) {
+      return {
+        refreshed: false,
+        mode: "client_credentials",
+        expiresAt: stored ? new Date(stored.expiresAtMs).toISOString() : undefined,
+      };
+    }
+    await this.saveOAuthRecord(refreshed, env);
+    return {
+      refreshed: true,
+      mode: "oauth",
+      expiresAt: new Date(refreshed.expiresAtMs).toISOString(),
+    };
   }
 
   async getAuthStatus(env: Env): Promise<SpotifyAuthStatus> {
@@ -323,6 +387,13 @@ export class SpotifyClient {
       return stored;
     }
 
+    if (!forceRefresh && env.AUTH_KV) {
+      const fresh = await this.loadOAuthRecord(env, true);
+      if (fresh && fresh.accessToken && Date.now() < fresh.expiresAtMs - 60_000) {
+        return fresh;
+      }
+    }
+
     if (!forceRefresh && this.inflightOAuth) {
       return this.inflightOAuth;
     }
@@ -375,6 +446,11 @@ export class SpotifyClient {
   private async apiGet<T>(pathOrUrl: string, env: Env): Promise<T | null> {
     const url = pathOrUrl.startsWith("https://") ? pathOrUrl : `${API_BASE}${pathOrUrl}`;
     if (!url.startsWith(API_BASE)) return null;
+
+    const isSearch = url.startsWith(`${API_BASE}/search`);
+    const now = Date.now();
+    if (isSearch && now < this.searchRateLimitedUntilMs) return null;
+    if (!isSearch && now < this.apiRateLimitedUntilMs) return null;
 
     let auth = await this.getAuthToken(env);
     if (!auth) return null;
@@ -429,7 +505,21 @@ export class SpotifyClient {
     }
 
     if (!res || !res.ok) {
-      if (res) console.error("[spotify] apiGet HTTP", res.status, new URL(url).pathname);
+      if (res?.status === 429) {
+        const retryHeader = Number(res.headers.get("retry-after") || "");
+        const waitS = Number.isFinite(retryHeader) && retryHeader > 0
+          ? Math.min(300, Math.max(15, Math.ceil(retryHeader)))
+          : 60;
+        const until = Date.now() + waitS * 1000;
+        if (isSearch) {
+          this.searchRateLimitedUntilMs = until;
+        } else {
+          this.apiRateLimitedUntilMs = until;
+        }
+        console.error("[spotify] apiGet 429 cooldown", waitS + "s", new URL(url).pathname);
+      } else if (res) {
+        console.error("[spotify] apiGet HTTP", res.status, new URL(url).pathname);
+      }
       return null;
     }
     return (await res.json().catch(() => null)) as T | null;

@@ -550,6 +550,10 @@ export function renderDesktopPageHtml(params: {
             <dt>Lyrics</dt>
             <dd>Lastwave (word-synced), Megalobiz (LRC), Lyrics.ovh (plain text)</dd>
           </div>
+          <div class="spec-item">
+            <dt>Rotation &amp; Cron</dt>
+            <dd>Health-aware failover with 20m Workers Cron refresh for Spotify and Jukebox<br><a class="inline-link" href="/health">Health JSON</a></dd>
+          </div>
         </dl>
       </section>
 

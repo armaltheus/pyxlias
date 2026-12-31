@@ -17,6 +17,11 @@ import { getBannerJpeg } from "./banner";
 import { renderDesktopPageHtml } from "./desktop-page";
 import { getIconPng } from "./icon";
 import { createProxyToken, handleAudioProxy, resolveProxySecret } from "./proxy";
+import {
+  BackendHealthRegistry,
+  KV_MAINTENANCE_KEY,
+  loadCachedHifiPool,
+} from "./sources/backend-health";
 import { JukeboxSessionManager, isJukeboxHost } from "./sources/jukebox-auth";
 import { LyricsClient } from "./sources/lyrics";
 import { MonochromeClient, parseMonochromeTrackId } from "./sources/monochrome";
@@ -190,6 +195,7 @@ export function createRouter(
     fetchFn?: FetchLike;
     getTlsStatus?: () => TlsHealthInfo | undefined;
     spotifyTokenStore?: SpotifyTokenStore;
+    health?: BackendHealthRegistry;
   } = {},
 ): Router {
   const fetchFn: FetchLike =
@@ -198,6 +204,7 @@ export function createRouter(
   const spotify = new SpotifyClient(fetchFn, deps.spotifyTokenStore);
   const jukeboxAuth = new JukeboxSessionManager(fetchFn);
   const lyrics = new LyricsClient(fetchFn);
+  const health = deps.health ?? new BackendHealthRegistry();
 
   return {
     async handle(req: Request, env: Env, ctx?: ExecutionContextLike): Promise<Response> {
@@ -239,14 +246,37 @@ export function createRouter(
       const allowedDomains = new Set(extractAllowedDomains(env));
       const reqConfig = parseRequestConfig(url, env);
       const jukeboxConfigured = Boolean(env.JUKEBOX_API_KEY?.trim() || reqConfig.jukeboxSession);
-      const servers = parseMonochromeServers(env.MONOCHROME_SERVERS, reqConfig.monochromeServer, {
-        streamProvider: reqConfig.streamProvider,
-        jukeboxConfigured,
-        includeDefaultBackends: true,
-      });
+      const needsBackends =
+        pathname === "/" ||
+        pathname === "/desktop" ||
+        pathname === "/health" ||
+        pathname === "/search" ||
+        pathname === "/album" ||
+        pathname === "/artist" ||
+        pathname === "/metadata" ||
+        pathname.startsWith("/stream/");
+      if (needsBackends) {
+        await health.hydrateFromKv(env);
+      }
+      const liveHifiPool = needsBackends ? await loadCachedHifiPool(env) : [];
+      const combinedEnvServers = [env.BACKEND_SERVERS, env.MONOCHROME_SERVERS]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join(",");
+      const servers = parseMonochromeServers(
+        combinedEnvServers || undefined,
+        reqConfig.monochromeServer,
+        {
+          streamProvider: reqConfig.streamProvider,
+          jukeboxConfigured,
+          monochromeSessionConfigured: Boolean(reqConfig.monoSession),
+          includeDefaultBackends: true,
+          extraBackends: liveHifiPool,
+        },
+      );
       const monochrome = new MonochromeClient({
         fetchFn,
         waitUntil: ctx ? (p) => ctx.waitUntil(p) : undefined,
+        health,
         sessionResolver: (server, opts) =>
           jukeboxAuth.getSession(env, server.url, reqConfig.jukeboxSession, opts),
       });
@@ -468,6 +498,17 @@ export function createRouter(
 
       if (pathname === "/health") {
         const authStatus = await spotify.getAuthStatus(env);
+        const lastMaintRaw = env.AUTH_KV
+          ? await env.AUTH_KV.get(KV_MAINTENANCE_KEY).catch(() => null)
+          : null;
+        let lastMaintenance: unknown;
+        if (lastMaintRaw) {
+          try {
+            lastMaintenance = JSON.parse(lastMaintRaw);
+          } catch {
+            lastMaintenance = undefined;
+          }
+        }
         const body: Record<string, unknown> = {
           ok: true,
           id: MODULE_ID,
@@ -476,8 +517,11 @@ export function createRouter(
           spotifyAuthMode: authStatus.mode,
           spotifyOAuthConnected: authStatus.oauthConnected,
           spotifyAuthUrl: `${origin}/auth/spotify`,
+          spotifyRateLimit: spotify.getRateLimitState(),
           defaultStreamProvider: "jukebox_spectrima",
           activeBackends: servers.map((s) => ({ name: s.name, kind: s.kind })),
+          backendHealth: health.getSnapshot(servers),
+          hifiPoolCount: liveHifiPool.length,
           monochromeServers: servers.map((s) => ({ name: s.name, kind: s.kind })),
           monochromeOptInOnly: true,
           monochromeStatusUrl: `${origin}/status/monochrome`,
@@ -487,6 +531,7 @@ export function createRouter(
           jukeboxKeyConfigured: Boolean(env.JUKEBOX_API_KEY?.trim()),
           jukeboxSessionConfigured: Boolean(env.JUKEBOX_SESSION?.trim()),
         };
+        if (lastMaintenance !== undefined) body.lastMaintenance = lastMaintenance;
         const tls = getTlsStatus?.();
         if (tls) body.tls = tls;
         return jsonResponse(body, 200, {}, isHead);
@@ -528,6 +573,7 @@ export function createRouter(
           );
           tracks = mcTracks.map((t) => sanitizeTrackArtwork(t, allowedDomains));
         }
+        ctx?.waitUntil(health.persistToKv(env));
 
         return jsonResponse({ tracks: tracks.slice(0, 15) }, 200, {}, isHead);
       }
@@ -610,6 +656,7 @@ export function createRouter(
             reqConfig.atmos,
           );
         }
+        ctx?.waitUntil(health.persistToKv(env));
 
         if (outcome.status === "turnstile_required") {
           const status = outcome.reason === "monochrome_session_required" ? 401 : 403;
